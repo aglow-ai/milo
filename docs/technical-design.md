@@ -1,0 +1,583 @@
+# Milo 个人助手 — 技术架构与设计方案
+
+> **文档状态**：Draft v2.0  
+> **最后更新**：2026-12-16  
+> **关联文档**：[产品需求文档（PRD）](./requirements.md)
+
+---
+
+## 1. 架构目标与核心决策
+
+针对个人助手场景中常见的三大工程陷阱——**业务表与 Agent Tool 持续膨胀**、**主链路写记忆导致的延迟与脏数据**、**重型向量/图数据库带来的运维与 Embedding 成本**——本方案确立以下 5 项核心架构决策：
+
+1. **单文件 SQLite 底座（Zero-Ops, Zero-Embedding-Required）**：全量业务状态、记忆数据与 FTS5 全文索引统一落在单个本地 SQLite 文件中；仅需配置一个 OpenAI 兼容 Chat 接口即可完整运行，不强制依赖 Embedding 服务或外部数据库。
+2. **极简能力原语模型（Anti-Bloat Primitives）**：不按业务名词持续建表，将数据层收敛为 **7 张稳定核心表**（`conversations`、`messages`、`user_profile`、`memories`、`items`、`item_links`、`triggers`），未来扩展新实体类型零表结构迁移。
+3. **SAG-Mem 无 Embedding 多跳检索 + L1 常驻画像**：全量对话零模型成本写入 SQLite FTS5 保证细节不失真；常规对话靠 L1 画像 + 单跳快检实现低延迟；复杂跨会话回忆按需触发 **SAG2（Query Expansion → Search → Judge → Expand）** 多跳检索引擎。
+4. **热冷路径分离（Sleep-Time Compute）+ 双时态记忆**：对话热路径专注低延迟响应与显式工具调用；记忆提炼、双时态冲突消解（`valid_from` / `valid_until` / `superseded_by`）、溯源分级与 L1 画像刷新下沉至后台冷路径异步执行。
+5. **MCP / 插件扩展边界**：外部专业应用（Apple/Google Calendar、Notion、邮件、IM 推送等）一律通过标准 MCP 或通知插件接入，保持内核小而稳定。
+
+---
+
+## 2. 系统总体架构
+
+### 2.1 部署与进程形态
+采用 **本地单进程常驻服务（Milo Core Server）+ 本地 Web UI**：
+- **后台常驻服务**（可配置 macOS `launchd` 开机自启）：统一承载 HTTP/SSE API、Agent 编排器、记忆引擎、Sleep-Time Worker、持久化调度引擎与通知分发器。即使关闭浏览器，提醒与后台整理依然正常运行。
+- **Web 前端**：通过 HTTP + SSE 与本地服务通信，渲染流式对话、动作卡片、日程/任务视图、记忆与画像管理及系统设置。
+
+### 2.2 分层模块图
+
+```mermaid
+flowchart TB
+    subgraph Client["交互与触达层"]
+        Web["Web UI (对话 / 日程任务 / 记忆画像 / 设置)"]
+        OSNotif["macOS 原生通知 / 浏览器通知"]
+        ExtClient["未来扩展端 (菜单栏 / CLI / IM Bot)"]
+    end
+
+    subgraph Server["Milo Core Server (本地常驻单进程)"]
+        API["REST + SSE API 层"]
+
+        subgraph HotPath["热路径 (实时对话, 低延迟)"]
+            CtxBuilder["Context Builder (画像 + 快照 + 单跳快检)"]
+            AgentLoop["Agent Orchestrator (Streaming + Tool Calling)"]
+            SAG["SAG-Mem 多跳检索引擎 (Search-Judge-Expand)"]
+        end
+
+        subgraph ColdPath["冷路径 (Sleep-Time Compute)"]
+            SleepWorker["Consolidation Worker (事实提炼 / 双时态冲突消解 / 画像刷新)"]
+        end
+
+        subgraph Engine["运行引擎与扩展"]
+            ItemSvc["原语服务层 (Items + Links + Zod Schema 校验)"]
+            Scheduler["持久化调度引擎 (Tick Scanner + RRULE + Catch-up)"]
+            Notifier["通知分发器 (SSE / Web Push / macOS / Webhook)"]
+            MCPSlot["MCP Client 扩展槽 (Phase 3)"]
+        end
+    end
+
+    subgraph LLM["模型适配层 (OpenAI Compatible)"]
+        MainLLM["对话主模型 (Chat + Tool Use)"]
+        LiteLLM["轻量模型 (可选, Judge 与 Sleep-Time 整理)"]
+    end
+
+    subgraph Storage["本地持久化层"]
+        SQLite[("milo.db (SQLite + FTS5)")]
+        MdSnap["Markdown 快照导出 (只读/备份)"]
+    end
+
+    Web <-->|"HTTP / SSE"| API
+    ExtClient -.-> API
+    API --> AgentLoop
+    API --> ItemSvc
+    AgentLoop --> CtxBuilder
+    AgentLoop <--> MainLLM
+    AgentLoop --> SAG
+    AgentLoop --> ItemSvc
+    AgentLoop --> Scheduler
+    AgentLoop -.-> MCPSlot
+    CtxBuilder --> SQLite
+    SAG <--> SQLite
+    SAG -.-> LiteLLM
+    ItemSvc <--> SQLite
+    AgentLoop -->|"会话空闲/结束信号"| SleepWorker
+    SleepWorker <--> LiteLLM
+    SleepWorker <--> SQLite
+    Scheduler <--> SQLite
+    Scheduler --> Notifier
+    Scheduler -.->|"定期触发整理/简报"| SleepWorker
+    Notifier --> Web
+    Notifier --> OSNotif
+    SQLite -.-> MdSnap
+```
+
+---
+
+## 3. 数据架构设计（SQLite 单文件）
+
+### 3.1 ER 关系图
+
+```mermaid
+erDiagram
+    conversations ||--o{ messages : contains
+    items ||--o{ triggers : "triggers (optional)"
+    items ||--o{ item_links : "connects"
+    memories ||--o{ item_links : "connects"
+
+    conversations {
+        text id PK
+        text title
+        text summary
+        text summary_upto_msg_id
+        text last_consolidated_msg_id
+        integer created_at
+        integer updated_at
+    }
+    messages {
+        text id PK
+        text conversation_id FK
+        text role
+        text content
+        text tool_calls_json
+        text tool_call_id
+        integer token_estimate
+        integer created_at
+    }
+    user_profile {
+        text section PK
+        text content_json
+        text trust_level
+        integer version
+        integer updated_at
+    }
+    memories {
+        text id PK
+        text category
+        text content
+        text provenance
+        text source_message_id
+        text trust_level
+        real importance
+        text status
+        text superseded_by
+        integer valid_from
+        integer valid_until
+        integer access_count
+        integer last_accessed_at
+        integer created_at
+    }
+    items {
+        text id PK
+        text type
+        text title
+        text content
+        text status
+        integer start_at
+        integer end_at
+        integer due_at
+        integer priority
+        text tags_json
+        text props_json
+        integer created_at
+        integer updated_at
+    }
+    item_links {
+        text id PK
+        text from_kind
+        text from_id
+        text to_kind
+        text to_id
+        text relation
+        integer created_at
+    }
+    triggers {
+        text id PK
+        text item_id FK
+        text kind
+        text title
+        integer trigger_at
+        text rrule
+        text status
+        integer snoozed_until
+        text channels_json
+        text payload_json
+        integer last_fired_at
+        integer created_at
+    }
+```
+
+### 3.2 核心表结构 DDL 草案
+
+> 时间戳统一存储 **Unix 毫秒时间戳（INTEGER）**，配合用户时区设置（存于 `settings` 表）在展示与 RRULE 展开时转换，彻底避免跨时区与字符串排序陷阱。
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+-- 1. 会话与消息（全量原文落盘，永不因摘要压缩丢细节）
+CREATE TABLE conversations (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '新对话',
+  summary TEXT, -- 结构化滚动摘要（当前目标 / 已确认结论 / 关键实体与ID / 未决事项）
+  summary_upto_msg_id TEXT, -- 滚动摘要已覆盖的最后一条消息水位线
+  last_consolidated_msg_id TEXT, -- Sleep-Time 长期记忆已整理的水位线
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
+  content TEXT NOT NULL,
+  content_tokens TEXT, -- 中文分词/Bigram 预处理文本，供 FTS5 索引
+  tool_calls_json TEXT,
+  tool_call_id TEXT,
+  token_estimate INTEGER NOT NULL DEFAULT 0, -- 写入时预估的 Token 数，用于上下文预算快速裁剪
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_messages_conv_time ON messages(conversation_id, created_at);
+
+-- 2. L1 核心用户画像（按主题分节存储，常驻 System Prompt）
+CREATE TABLE user_profile (
+  section TEXT PRIMARY KEY, -- identity / preferences / routines / relationships / goals
+  content_json TEXT NOT NULL,
+  trust_level TEXT NOT NULL DEFAULT 'inferred' CHECK (trust_level IN ('user_explicit', 'inferred')),
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+
+-- 3. L2 双时态原子记忆（支持生命周期、冲突替代与来源溯源）
+CREATE TABLE memories (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL, -- preference / fact / habit / relationship / decision / context
+  content TEXT NOT NULL,
+  content_tokens TEXT,
+  provenance TEXT NOT NULL, -- conversation / user_manual / external_tool
+  source_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+  trust_level TEXT NOT NULL CHECK (trust_level IN ('user_explicit', 'inferred', 'external')),
+  importance REAL NOT NULL DEFAULT 0.5,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'deleted')),
+  superseded_by TEXT REFERENCES memories(id) ON DELETE SET NULL,
+  valid_from INTEGER NOT NULL,
+  valid_until INTEGER, -- NULL 表示当前仍有效
+  access_count INTEGER NOT NULL DEFAULT 0,
+  last_accessed_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_memories_active ON memories(status, category, importance DESC);
+
+-- 4. 统一事项与实体原语（Phase 1 内置 event / task / note，可扩展 habit / person / goal）
+CREATE TABLE items (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL, -- event / task / note / (future: habit, person, goal...)
+  title TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  content_tokens TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'in_progress', 'done', 'cancelled', 'archived')),
+  start_at INTEGER,
+  end_at INTEGER,
+  due_at INTEGER,
+  priority INTEGER NOT NULL DEFAULT 2 CHECK (priority BETWEEN 1 AND 3), -- 1=高, 2=中, 3=低
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  props_json TEXT NOT NULL DEFAULT '{}', -- 各 type 专属扩展属性，由应用层 Schema 强校验
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_items_type_status ON items(type, status);
+CREATE INDEX idx_items_time_range ON items(start_at, end_at);
+CREATE INDEX idx_items_due ON items(due_at, status);
+
+-- 5. 轻量关系图边（任意实体与记忆之间的关联）
+CREATE TABLE item_links (
+  id TEXT PRIMARY KEY,
+  from_kind TEXT NOT NULL CHECK (from_kind IN ('item', 'memory')),
+  from_id TEXT NOT NULL,
+  to_kind TEXT NOT NULL CHECK (to_kind IN ('item', 'memory')),
+  to_id TEXT NOT NULL,
+  relation TEXT NOT NULL, -- belongs_to / mentions / depends_on / related_to
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_links_from ON item_links(from_kind, from_id);
+CREATE INDEX idx_links_to ON item_links(to_kind, to_id);
+
+-- 6. 统一持久化调度与提醒触发器
+CREATE TABLE triggers (
+  id TEXT PRIMARY KEY,
+  item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('reminder', 'briefing', 'sleep_consolidate')),
+  title TEXT NOT NULL,
+  trigger_at INTEGER NOT NULL,
+  rrule TEXT, -- RFC 5545 重复规则，如 FREQ=WEEKLY;BYDAY=MO
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'triggered', 'acknowledged', 'snoozed', 'dismissed', 'cancelled')),
+  snoozed_until INTEGER,
+  channels_json TEXT NOT NULL DEFAULT '["in_app","macos"]',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  last_fired_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_triggers_due ON triggers(status, trigger_at);
+
+-- 7. 系统配置（KV 存储，含模型配置、时区、DND 时段等）
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- FTS5 全文检索虚拟表（SAG-Mem 与全局搜索底座）
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+  message_id UNINDEXED,
+  conversation_id UNINDEXED,
+  content_tokens,
+  tokenize = 'unicode61'
+);
+
+CREATE VIRTUAL TABLE memories_fts USING fts5(
+  memory_id UNINDEXED,
+  content_tokens,
+  tokenize = 'unicode61'
+);
+
+CREATE VIRTUAL TABLE items_fts USING fts5(
+  item_id UNINDEXED,
+  type UNINDEXED,
+  content_tokens,
+  tokenize = 'unicode61'
+);
+```
+
+### 3.3 `items.props_json` 类型契约示例
+通过后端 Schema 注册表（如 Zod / Pydantic）强制校验 `props_json`，避免非结构化垃圾数据：
+- `event`: `{ all_day?: boolean, location?: string, rrule?: string, attendees?: string[] }`
+- `task`: `{ completed_at?: number, estimate_minutes?: number, checklist?: { text: string, done: boolean }[] }`
+- `note`: `{ source_url?: string, pinned?: boolean }`
+
+---
+
+## 4. 记忆引擎详细设计
+
+### 4.1 中文 FTS5 分词策略
+SQLite FTS5 内置 `unicode61` 对中文按整段切分，召回率极差。写入 `*_fts` 前通过统一分词预处理函数生成 `content_tokens`：
+- **中文片段**：使用轻量分词（TypeScript 可采用 `Intl.Segmenter('zh-CN', { granularity: 'word' })` 叠加 2-gram 切词，零原生编译依赖；Python 可用 `jieba` 搜索引擎模式）。
+- **英文与数字**：保留原词小写并按非字母数字切分。
+- 查询时对检索词使用完全一致的预处理，确保 BM25 精准命中。
+
+### 4.2 热路径与 SAG2 多跳深度回忆
+
+```mermaid
+sequenceDiagram
+    actor User as 用户
+    participant Agent as Agent 编排器
+    participant SAG as SAG-Mem 检索引擎
+    participant DB as SQLite (FTS5 + Core)
+    participant LLM as OpenAI 兼容模型
+    participant Sleep as Sleep-Time Worker
+
+    User->>Agent: 发送消息
+    par 热路径上下文组装 (< 50ms)
+        Agent->>DB: 读取 L1 核心画像 + 今明两日日程/高优待办快照
+        Agent->>DB: 单跳 FTS5 快检 Top-K 活跃双时态记忆
+    end
+    Agent->>LLM: 流式请求 (System Prompt + 上下文 + 10 个内置原语工具)
+
+    alt 模型判断需要跨会话深挖细节
+        LLM-->>Agent: Tool Call: deep_recall(query, time_hint?)
+        loop 最多 3 跳 (Search → Judge → Expand)
+            Agent->>SAG: Query Expansion (生成同义词/实体关联查询词)
+            SAG->>DB: 并行查 memories_fts + messages_fts + items_fts (BM25)
+            SAG->>LLM: 轻量 Judge 筛选有效证据 + 决定是否需要下一跳新线索
+        end
+        SAG-->>Agent: 返回精炼证据链 (附带日期与会话出处)
+    end
+
+    opt 日程/任务/提醒/显式记忆操作
+        LLM-->>Agent: Tool Call: upsert_item / schedule_trigger / remember
+        Agent->>DB: 校验并持久化，返回结构化动作结果
+    end
+
+    LLM-->>User: SSE 流式回复 + 结构化确认卡片
+
+    Note over Agent,Sleep: 冷路径 (会话静默 N 分钟后或定时触发，零阻塞)
+    Agent-->>Sleep: 触发增量整理任务
+    Sleep->>DB: 拉取未整理消息片段 + 相关活跃 memories
+    Sleep->>LLM: 提炼候选事实 + 判定 ADD / UPDATE / SUPERSEDE / NOOP
+    Sleep->>DB: 写入双时态变更、建立 item_links、按需刷新 L1 画像
+```
+
+#### SAG2 多跳检索（`deep_recall`）控制参数
+为兼顾精准度与响应耗时，多跳闭环设置硬边界：
+- **最大跳数**：默认 `max_hops = 2`（复杂查询上限 3 跳），每跳 BM25 召回 Top 12 候选片段。
+- **早停机制**：Judge 判断当前已收集证据足以回答查询，或新一跳无新增未访问候选 ID 时立即终止。
+- **结果去重与窗口补全**：命中某条历史消息时，顺带拉取其前后各 1 条对话（Window ±1）作为完整语境返回给主模型。
+- **可选平滑升级**：若用户后续在设置中配置了 Embedding 接口，仅需在首跳召回中叠加余弦相似度 RRF 融合，多跳框架无需改动。
+
+### 4.3 冷路径（Sleep-Time Compute）与防污染规则
+后台 Worker 在「会话静默 3 分钟后」或「每日定时整理窗口」运行，执行 4 步管线：
+1. **增量读取**：仅处理 `messages.created_at > last_consolidated_msg_id` 的新增对话，避免重复扫描。
+2. **结构化事实提炼**：调用轻量模型（若未配置则复用主模型）输出严格 JSON 候选事实列表（含类别、重要度、是否含时间边界、关联实体）。
+3. **双时态冲突消解**：对每条候选事实用 FTS5 召回最相似的已有活跃 `memories`，由模型决策：
+   - `ADD`：全新事实，写入新记录（`valid_from = now`）。
+   - `UPDATE`：补充细化旧事实，更新内容并保留溯源。
+   - `SUPERSEDE`：旧事实已失效（如换工作、戒咖啡），新建新记忆并将旧记忆置为 `status = 'superseded'`、`valid_until = now`、`superseded_by = new_id`。
+   - `NOOP`：已存在或无长期价值（如一次性闲聊）。
+4. **可信度护栏与 L1 画像刷新**：
+   - 仅 `trust_level IN ('user_explicit', 'inferred')` 的高价值长期记忆允许触发 L1 画像合并；
+   - `trust_level = 'external'`（未来来自外部网页、邮件、第三方工具的内容）**严禁自动改写 `user_profile`**，从机制上阻断间接提示词注入导致的持久化记忆投毒；
+   - L1 画像总长度强制控制在 **≤ 1000 tokens**，超限时按重要度压缩合并。
+
+---
+
+## 5. Agent 编排与工具层设计
+
+### 5.1 Context Builder 与长上下文管理机制
+
+个人助手的上下文膨胀不仅来自多轮闲聊，更常源于**大段工具返回结果**与**不断变肥的常驻记忆**。为兼顾响应速度、Token 成本、Prefix Cache 命中率与“压缩不失忆”，Context 管理按 **5 层防线** 设计：
+
+#### 1. 显式分桶预算与 KV-Cache 友好拼装顺序
+不为单次请求无限制堆满模型上限（避免 Context Rot 与高昂费用），而是设置可配置的**工作上下文预算**（如默认 `max_context_tokens = min(model_limit * 0.75, 24000)`），并**按稳定性从高到低排序**以最大化命中模型侧 Prompt Prefix Caching：
+
+```mermaid
+flowchart LR
+    P1["1. 稳定前缀区: 人设 + 工具定义 + L1画像"]
+    P2["2. 会话摘要区: 结构化滚动摘要"]
+    P3["3. 活跃历史区: 近N轮对话 + 旧工具折叠"]
+    P4["4. 动态尾注区: 时间 + 近窗快照 + 快检记忆"]
+    P5["5. 本轮交互区: 用户输入 + Tool Loop + 输出预留"]
+
+    P1 --> P2 --> P3 --> P4 --> P5
+```
+
+> **Prefix Cache 要点**：当前精确时间、近窗日程快照、本轮单跳快检记忆属于每轮必变的动态内容，**禁止插入 System Prompt 头部**，而应作为本轮上下文附注拼在历史消息之后、最新用户输入之前，避免每轮击穿前缀缓存。
+
+#### 2. 工具结果封顶与跨轮折叠（Observation Masking）
+- **单次返回硬封顶**：任何工具输出超过阈值（如 `2,000 tokens`）时，在工具执行层截断并附带 `truncated: true` 与 `total_count`，引导模型按需缩小条件或分页查询。
+- **跨轮自动折叠**：距离当前轮次超过 2 轮的历史 `role: 'tool'` 大段 JSON 返回值，在 Context Builder 组装请求时自动替换为极简占位摘要（如 `[已折叠: query_items 返回 12 条记录，摘要已由后续回复吸收]`）；完整原文仍持久化在 `messages` 表中，随时可回溯。
+
+#### 3. 无损优先的增量滑动压缩（Pre-Compaction Flush）
+当 `summary_upto_msg_id` 之后的活跃消息累计 `token_estimate` 超过历史桶预算的 **75%**（软阈值）时，触发增量压缩：
+1. **先沉淀再滑出（Pre-Compaction Flush）**：先对即将滑出活跃窗口的旧消息执行一次增量事实提炼，将其中高价值偏好、决定、实体写入双时态 `memories` 表，防止信息在摘要中丢失。
+2. **结构化滚动摘要**：使用固定模板更新 `conversations.summary`（包含 **当前主题 / 已确认结论 / 关键实体与 ID / 未决事项**），推进 `summary_upto_msg_id` 水位线，并始终保留**最近 6–10 轮原始消息**在活跃窗口内维持流畅手感。
+3. **底层 100% 无损 + SAG-Mem 回溯**：被滑出活跃窗口的历史消息**永不删除**，原文全量保留在 `messages` + `messages_fts` 中；后续任意时刻追问细节时，Agent 可通过 `deep_recall` 精准捞回原始对话。
+
+#### 4. 常驻内容防膨胀护栏
+- **L1 核心画像硬封顶（≤ 1,000 tokens）**：Sleep-Time 刷新画像超限时，强制合并同义条目并将低频细节降级保留在 L2 `memories`，不让常驻 Prompt 持续膨胀。
+- **近窗快照收敛**：动态尾注仅注入「今明两日日程 + Top 5 紧急/即将到期任务 + 未确认提醒」，其余长尾数据由模型按需调用 `query_items`。
+
+#### 5. 极端长上下文兜底
+- **超长用户输入自动转存**：若用户一次性粘贴超大文本（如超过 `4,000 tokens` 的文档或会议纪要），后端自动将其落盘为 `item(type='note')` 并写入 `items_fts`，对话窗口内仅保留前段预览与 `item_id`，由 Agent 按需分段检索处理。
+- **发送前预估 + 400 超限自愈**：写入消息时缓存本地 `token_estimate`（留 15% 安全冗余）；若上游仍返回 `context_length_exceeded`，编排器自动执行一轮激进降级（折叠全部历史工具输出并收窄活跃窗口）后重试一次，避免直接中断对话。
+
+### 5.2 精简内置工具规格（10 个核心原语工具）
+
+| 分组 | 工具名 | 核心参数 | 行为说明 |
+| :--- | :--- | :--- | :--- |
+| **事项原语** | `upsert_item` | `id?, type, title, content?, status?, start_at?, end_at?, due_at?, priority?, tags?, props?` | 创建或更新 `event / task / note`，内置 Schema 校验 |
+| | `query_items` | `types?, status?, from_time?, to_time?, keyword?, limit?` | 按时间范围、状态、关键词统一查询日程/任务/速记 |
+| | `delete_item` | `id, reason?` | 软删除或取消指定事项，并级联取消其未触发提醒 |
+| | `link_items` | `from_kind, from_id, to_kind, to_id, relation` | 建立事项与事项/记忆之间的关系 |
+| **调度原语** | `schedule_trigger` | `item_id?, title, trigger_at, rrule?, channels?` | 创建一次性或周期性提醒触发器 |
+| | `manage_trigger` | `id, action(ack\|snooze\|dismiss\|cancel), snooze_minutes?` | 确认、推迟（Snooze）或取消提醒 |
+| | `list_triggers` | `status?, from_time?, to_time?` | 查看即将触发或已错过的提醒列表 |
+| **记忆原语** | `deep_recall` | `query, time_hint?, max_hops?` | 触发 SAG2 多跳检索引擎深挖历史对话与记忆 |
+| | `remember` | `category, content, importance?` | 用户显式要求记住时直接以 `user_explicit` 写入 |
+| | `forget` | `query_or_id` | 检索并令指定错误/敏感记忆失效或删除 |
+
+> **LLM 调用保护**：Tool Calling 循环设置最大步数上限（如 `max_steps = 6`），单工具执行异常时返回结构化错误信息交由模型优雅降级回复，防止死循环。
+
+### 5.3 模型适配层
+- 基于标准 OpenAI Chat Completions 协议（`baseURL` + `apiKey` + `model`），天然兼容 OpenAI、DeepSeek、OpenRouter、SiliconFlow、本地 Ollama 等。
+- 支持配置两套模型槽位：
+  - `primary_model`：负责主对话与 Tool Calling；
+  - `lite_model`（可选，默认回退至 `primary_model`）：负责 SAG2 Judge、Query Expansion、会话标题生成与 Sleep-Time 后台整理，显著降低成本。
+
+---
+
+## 6. 调度与提醒引擎设计
+
+### 6.1 提醒状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending : 创建提醒
+    pending --> triggered : 到达 trigger_at
+    triggered --> acknowledged : 用户点击「知道了」
+    triggered --> snoozed : 用户点击 Snooze (+10m/+1h)
+    triggered --> dismissed : 用户忽略
+    snoozed --> triggered : 到达 snoozed_until
+    pending --> cancelled : 关联事项删除或用户取消
+    acknowledged --> [*]
+    dismissed --> [*]
+    cancelled --> [*]
+```
+
+### 6.2 可靠性与幂等机制
+- **轻量持久化轮询**：调度器每 15 秒扫描一次 `triggers` 表中 `(status = 'pending' AND trigger_at <= now)` 或 `(status = 'snoozed' AND snoozed_until <= now)` 的记录。
+- **事务级防重**：扫描命中后先在 SQLite 事务内原子更新 `status = 'triggered'` 与 `last_fired_at = now`，再派发通知，保证同一提醒不会被重复触发。
+- **周期重复展开（RRULE）**：若命中记录带有 `rrule`（如每周一 09:00），在触发当前实例的同时自动计算并写入下一次 `trigger_at` 实例。
+- **离线补偿（Catch-up）**：服务启动或检测到相邻两次 Tick 间隔超过阈值（如电脑休眠恢复 > 2 分钟）时，查询所有过期未确认提醒；若过期条目 > 1 条，聚合发送一条汇总通知并推送到前端待处理队列，避免瞬间弹出几十条弹窗。
+
+### 6.3 多通道通知分发器
+抽象统一 `NotificationChannel` 接口：
+1. **In-App SSE Channel**：通过持久 SSE 连接实时推送给打开的 Web 界面，弹出带「知道了 / 推迟 10 分钟 / 推迟 1 小时」按钮的提醒卡片。
+2. **Browser Notification Channel**：前端收到 SSE 提醒事件且页面在后台标签时，调用 Web Notification API。
+3. **macOS Native Channel**：后端调用 `osascript`（或可选 `terminal-notifier`）发送原生系统通知，**关闭浏览器仍可准时送达**。
+4. **Webhook / IM Channel（Phase 3）**：可扩展飞书、钉钉、Telegram、Bark 推送插件。
+
+---
+
+## 7. API 与前后端通信概要
+
+| 类别 | 端点示例 | 说明 |
+| :--- | :--- | :--- |
+| **对话** | `GET /api/conversations`、`POST /api/conversations` | 会话列表与新建 |
+| | `POST /api/conversations/:id/messages` (SSE) | 流式发送消息，依次推送 `token`、`tool_action`、`done` 事件 |
+| **事项与看板** | `GET/POST /api/items`、`PATCH/DELETE /api/items/:id` | 统一查询与管理日程、任务、速记 |
+| **提醒与实时推送** | `GET /api/triggers`、`POST /api/triggers/:id/action` | 查询提醒、执行确认 / Snooze / 取消 |
+| | `GET /api/events/stream` (SSE) | 全局实时事件流（提醒触发、后台记忆更新通知） |
+| **记忆与画像** | `GET/PATCH /api/profile` | 查看与手动编辑 L1 核心画像 |
+| | `GET/POST/PATCH/DELETE /api/memories`、`GET /api/memories/export.md` | 管理双时态记忆、手动触发整理与导出 Markdown |
+| **系统设置** | `GET/PATCH /api/settings`、`POST /api/settings/test-llm`、`POST /api/settings/test-notify` | 模型连通性校验与通知测试 |
+
+---
+
+## 8. 技术栈选型与工程目录规划
+
+当前开发环境已具备 **Node.js v22.22 + pnpm** 与 **Python 3.13 + uv**。
+
+### 8.1 方案对比
+
+| 维度 | 方案 A：全栈 TypeScript（推荐） | 方案 B：Python FastAPI + React |
+| :--- | :--- | :--- |
+| **后端框架** | Node.js 22 + Hono / Fastify + TypeScript | FastAPI + Python 3.13 (`uv`) |
+| **前端框架** | React + Vite + Tailwind CSS | React + Vite + Tailwind CSS |
+| **SQLite 与校验** | `better-sqlite3` + FTS5 + Zod + `Intl.Segmenter` 中文切词 | `sqlite3`/SQLAlchemy + FTS5 + Pydantic + `jieba` |
+| **AI 与 MCP SDK** | `openai` + `@modelcontextprotocol/sdk` | `openai` + `mcp` |
+| **综合评价** | 前后端同语言共享类型契约，单仓库开发、联调、构建与常驻运行最顺滑 | 若后续计划深度定制 Python NLP/本地重排模型（如自训 JEV）则更顺手 |
+
+### 8.2 推荐目录结构（以方案 A Monorepo 为例）
+
+```text
+Milo/
+├── docs/
+│   ├── requirements.md          # 产品需求文档 (PRD)
+│   └── technical-design.md      # 技术架构与详细设计
+├── packages/
+│   └── shared/                  # 前后端共享类型、Zod Schema（items props / API 契约）
+├── apps/
+│   ├── server/                  # Milo Core 本地常驻服务
+│   │   ├── src/
+│   │   │   ├── db/              # SQLite 初始化、迁移、FTS5 分词封装
+│   │   │   ├── llm/             # OpenAI 兼容适配层、流式 Tool Calling 封装
+│   │   │   ├── memory/          # L1 画像、SAG-Mem 多跳检索、Sleep-Time Worker
+│   │   │   ├── domain/          # items / item_links 原语服务
+│   │   │   ├── scheduler/       # triggers 轮询调度、RRULE、Catch-up、通知分发
+│   │   │   ├── agent/           # Context Builder、内置 10 个原语工具、编排器
+│   │   │   └── routes/          # HTTP + SSE 路由
+│   └── web/                     # React + Vite 前端界面
+│       └── src/
+│           ├── pages/           # Chat / Schedule & Tasks / Memory / Settings
+│           └── components/      # 流式消息、动作确认卡片、提醒弹窗
+└── data/                        # 运行时本地数据（已 gitignore）
+    └── milo.db                  # 单文件 SQLite 数据库
+```
+
+---
+
+## 9. 关键技术风险与应对
+
+| 风险点 | 潜在问题 | 缓解策略 |
+| :--- | :--- | :--- |
+| **中文 BM25 同义词漏召回** | 用户问"戒咖啡"而历史原文是"喝美式睡不着" | 索引期使用中文分词 + Bigram；`deep_recall` 首跳强制执行轻量 Query Expansion 扩展同义词与实体词；Phase 2 预留可选 Embedding 混合开关 |
+| **相对时间解析偏差** | 模型把"下周三"算错日期或时区偏移 | System Prompt 注入精确本地日期、星期与本周/下周日历锚点；工具入参强制 ISO-8601 带时区格式并由后端二次合法性校验 |
+| **后台记忆整理漂移或幻觉** | Sleep-Time Worker 过度推断用户意图 | 严格提示词约束（仅提炼有明确依据的事实）；记录 `source_message_id` 溯源；界面提供一键撤销/删除；外部低可信数据禁止改写 L1 画像 |
+| **休眠唤醒提醒风暴** | 电脑合盖两天后打开瞬间弹出大量提醒 | Catch-up 检测到多条过期提醒时自动聚合为一条「错过提醒汇总」，避免系统通知刷屏 |
+| **长会话与工具返回撑爆上下文** | 上下文超限报错、费用飙升或压缩后丢失细节 | 采用分桶预算 + KV-Cache 友好拼装 + 历史工具结果折叠 + Pre-Compaction Flush 滑动摘要 + 原文全量入 FTS5 支持 `deep_recall` 无损回溯 |
+
+---
+
+## 10. 实施前待确认技术项
+
+1. **技术栈拍板**：采用 **方案 A（全栈 TypeScript）** 还是 **方案 B（Python FastAPI + React）**？
+2. **后台常驻方式**：Phase 1 先提供一键前台/后台启动脚本，还是同时提供 macOS `launchd` 开机自启安装脚本？
+3. **默认测试模型**：你在开发验收阶段准备用哪家 OpenAI 兼容端点（例如 OpenAI / DeepSeek / OpenRouter / 本地 Ollama）？便于我们在配置模板与 Prompt 兼容性上优先针对性调优。
