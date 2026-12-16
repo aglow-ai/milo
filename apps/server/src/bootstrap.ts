@@ -59,6 +59,14 @@ export function createMiloServer(options?: {
   const activeRuns = new ActiveRunManager();
   const eventHub = new EventHub();
 
+  // Silently push UI updates when post-turn background memory extraction adds/updates memories
+  orchestrator.sleepConsolidator.setOnConsolidated((r) => {
+    eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+    if (r.profileUpdated) {
+      eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+    }
+  });
+
   if (options?.syncMcpOnStart !== false) {
     const initialServers = getSettings().tools.mcpServers;
     if (initialServers.length > 0) {
@@ -779,6 +787,7 @@ export function createMiloServer(options?: {
     eventHub,
     close: () => {
       activeRuns.abortAll();
+      orchestrator.sleepConsolidator.cancelAllTimers();
       scheduler.stop();
       void mcpManager.closeAll();
       db.close();

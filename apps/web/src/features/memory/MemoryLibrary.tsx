@@ -182,6 +182,15 @@ export function MemoryLibrary({
                       <ShieldCheck className="w-3 h-3" />
                       {m.trust_level === 'user_explicit' ? '用户确认' : '对话推断'}
                     </span>
+                    {m.ttl_kind === 'episodic' && (
+                      <span
+                        className="rounded-md px-2 py-0.5 text-[11px] font-medium"
+                        style={{ background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
+                        title="阶段性上下文记忆，随时间自动衰减淡出热召回"
+                      >
+                        近期上下文
+                      </span>
+                    )}
                     {isSuperseded && (
                       <span
                         className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
@@ -254,12 +263,27 @@ export function MemoryLibrary({
                     </div>
                   </div>
                 ) : (
-                  <p
-                    className={`mt-2.5 text-[14px] leading-relaxed ${isSuperseded ? 'line-through' : ''}`}
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {m.content}
-                  </p>
+                  <>
+                    <p
+                      className={`mt-2.5 text-[14px] leading-relaxed ${isSuperseded ? 'line-through' : ''}`}
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {m.content}
+                    </p>
+                    {m.keywords && m.keywords.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {m.keywords.map((kw) => (
+                          <span
+                            key={kw}
+                            className="rounded-md px-1.5 py-0.5 text-[11px]"
+                            style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                          >
+                            #{kw}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div

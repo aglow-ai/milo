@@ -83,6 +83,7 @@ describe('@milo/agent', () => {
     });
 
     expect(saved).not.toBeNull();
+    orchestrator.sleepConsolidator.cancelAllTimers();
     expect(events.filter((e) => e.type === 'tool_action')).toHaveLength(2);
     expect(db.items.query({ types: ['event'] })).toHaveLength(1);
     expect(db.triggers.list({ status: 'pending' })).toHaveLength(1);
@@ -229,5 +230,49 @@ describe('@milo/agent', () => {
     expect(execRes.output).toContain('<untrusted_external_content source="mcp" origin="github/create_issue">');
     expect(execRes.output).toContain('Issue #42 created successfully');
     expect(execRes.card?.entityKind).toBe('mcp');
+  });
+
+  it('keeps systemPrompt 100% immutable when profile/memories change and injects contextual memory at the tail', () => {
+    db = createMiloDb(':memory:');
+    const scheduler = new SchedulerEngine(db, () => DEFAULT_APP_SETTINGS);
+    const router = { hasConfiguredModel: () => false } as unknown as ModelRouter;
+    const orchestrator = new AgentOrchestrator(db, router, scheduler, () => DEFAULT_APP_SETTINGS);
+    const conv = db.conversations.create('元旦旅行');
+
+    const before = orchestrator.contextBuilder.build({
+      conversationId: conv.id,
+      latestUserText: '元旦想去周边游玩有什么推荐',
+    });
+
+    // Mutate both L1 profile and L2 memories mid-session
+    orchestrator.profileManager.mergeEntries(
+      'identity',
+      [{ key: '居住地', value: '用户居住在上海。' }],
+      'user_explicit',
+    );
+    db.memories.create({
+      category: 'preference',
+      content: '带父母出游时尽量避免泡温泉，偏好轻松行程',
+      keywords: ['父母', '旅游', '周边', '温泉', '行程'],
+      ttl_kind: 'permanent',
+      trust_level: 'inferred',
+      importance: 0.9,
+    });
+
+    const after = orchestrator.contextBuilder.build({
+      conversationId: conv.id,
+      latestUserText: '元旦想去周边游玩有什么推荐',
+    });
+
+    // System prompt MUST stay byte-for-byte identical (zero Prefix Cache invalidation!)
+    expect(after.systemPrompt).toBe(before.systemPrompt);
+    expect(after.systemPrompt).not.toContain('上海');
+    expect(after.systemPrompt).not.toContain('泡温泉');
+
+    // Dynamic tail (<current_context>) carries both Topic Map and relevant memories!
+    const lastUserContent = after.messages[after.messages.length - 1]?.content ?? '';
+    expect(lastUserContent).toContain('可用用户记忆目录');
+    expect(lastUserContent).toContain('上海');
+    expect(lastUserContent).toContain('泡温泉');
   });
 });

@@ -9,6 +9,7 @@ import {
   ItemStatusSchema,
   LinkKindSchema,
   MemoryCategorySchema,
+  MemoryTtlKindSchema,
   NotificationChannelTypeSchema,
   type ToolActionCard,
   formatLocalDateTime,
@@ -167,7 +168,7 @@ export const BUILTIN_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
   {
     name: 'remember',
     description:
-      '当用户明确要求“记住……”或表达重要且明确的个人偏好/事实时，立即以高可信度(user_explicit)写入长期记忆。',
+      '仅当用户明确要求“帮我记住/更新某条信息”时同步调用，以高可信度(user_explicit)立即写入记忆。普通聊天中自然流露的个人信息会自动在后台静默沉淀，无需调用此工具打断回复。',
     parameters: {
       type: 'object',
       properties: {
@@ -176,11 +177,21 @@ export const BUILTIN_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
           enum: ['preference', 'fact', 'habit', 'relationship', 'decision', 'context'],
         },
         content: { type: 'string', description: '简洁清晰的记忆事实' },
+        keywords: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '3~6 个场景触发词/同义词，便于未来口语提问召回',
+        },
+        ttl_kind: {
+          type: 'string',
+          enum: ['permanent', 'episodic'],
+          description: 'permanent=长期属性，episodic=阶段性短期上下文',
+        },
         importance: { type: 'number', description: '重要度 0.1-1.0，默认 0.85' },
         profile_section: {
           type: 'string',
           enum: ['identity', 'preferences', 'routines', 'relationships', 'goals'],
-          description: '若属于核心画像，同时写入 L1 画像分节',
+          description: '若属于核心画像，同时写入核心画像分节',
         },
         profile_key: { type: 'string', description: '画像条目键名（如“饮食偏好”）' },
       },
@@ -500,6 +511,8 @@ export async function executeBuiltinTool(
           .object({
             category: MemoryCategorySchema,
             content: z.string().min(2),
+            keywords: z.array(z.string().min(1).max(32)).max(12).optional(),
+            ttl_kind: MemoryTtlKindSchema.optional(),
             importance: z.number().min(0.1).max(1).optional(),
             profile_section: z
               .enum(['identity', 'preferences', 'routines', 'relationships', 'goals'])
@@ -511,6 +524,8 @@ export async function executeBuiltinTool(
         const mem = ctx.db.memories.create({
           category: parsed.category,
           content: parsed.content,
+          keywords: parsed.keywords,
+          ttl_kind: parsed.ttl_kind,
           provenance: 'conversation',
           trust_level: 'user_explicit',
           importance: parsed.importance ?? 0.85,

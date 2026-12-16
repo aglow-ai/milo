@@ -219,6 +219,9 @@ export class AgentOrchestrator {
         await this.generateConversationTitle(conversationId, rawUserText, options.onEvent);
       }
 
+      // Silently schedule post-turn memory extraction in the background (zero latency impact, no "please remember" needed)
+      this.sleepConsolidator.schedulePostTurn(conversationId);
+
       return savedAssistant;
     } catch (err) {
       const isAborted =

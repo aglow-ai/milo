@@ -87,7 +87,7 @@ export function ProfilePanel({
           />
         </div>
         <p className="mt-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-          常驻 System Prompt 稳定前缀区，享受 Prefix Cache；外部低可信数据严禁自动篡改。
+          作为结构化核心画像按话题动态召回，不再硬塞进 System Prompt（零缓存失效）；外部低可信数据严禁自动篡改。
         </p>
       </div>
 
