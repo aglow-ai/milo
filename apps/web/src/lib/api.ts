@@ -1,0 +1,226 @@
+import type {
+  AppSettings,
+  ChatMessage,
+  ChatStreamEvent,
+  Conversation,
+  CreateMemoryInput,
+  CreateTriggerInput,
+  Item,
+  Memory,
+  ProfileEntry,
+  ProfileSectionKey,
+  ProviderConfig,
+  Trigger,
+  TriggerAction,
+  UpsertItemInput,
+  UserProfileSection,
+} from '@milo/shared';
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error((body as { message?: string }).message || `请求失败 (${res.status})`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export interface HealthInfo {
+  ok: boolean;
+  serverTime: number;
+  timezone: string;
+  hasConfiguredModel: boolean;
+  primaryModel: {
+    providerType: 'openai' | 'gemini' | 'anthropic';
+    providerName: string;
+    model: string;
+  } | null;
+}
+
+export const api = {
+  // Health
+  getHealth: () => requestJson<HealthInfo>('/api/health'),
+
+  // Conversations
+  listConversations: () => requestJson<{ conversations: Conversation[] }>('/api/conversations'),
+  createConversation: (title?: string) =>
+    requestJson<{ conversation: Conversation }>('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    }),
+  renameConversation: (id: string, title: string) =>
+    requestJson<{ conversation: Conversation }>(`/api/conversations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+  deleteConversation: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/conversations/${id}`, { method: 'DELETE' }),
+  getMessages: (conversationId: string) =>
+    requestJson<{ conversation: Conversation; messages: ChatMessage[] }>(
+      `/api/conversations/${conversationId}/messages`,
+    ),
+
+  async streamMessage(
+    conversationId: string,
+    content: string,
+    onEvent: (event: ChatStreamEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await fetch(`/api/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error((body as { message?: string }).message || `发送失败 (${res.status})`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() ?? '';
+
+      for (const chunk of chunks) {
+        const dataLines = chunk
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length === 0) continue;
+        try {
+          const parsed = JSON.parse(dataLines.join('\n')) as ChatStreamEvent;
+          onEvent(parsed);
+        } catch {
+          // Ignore malformed keepalive chunks
+        }
+      }
+    }
+  },
+
+  // Items
+  listItems: (params?: { types?: string; status?: string; q?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.types) sp.set('types', params.types);
+    if (params?.status) sp.set('status', params.status);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return requestJson<{ items: Item[] }>(`/api/items${qs ? `?${qs}` : ''}`);
+  },
+  createItem: (input: UpsertItemInput) =>
+    requestJson<{ item: Item; created: boolean }>('/api/items', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateItem: (id: string, patch: Partial<UpsertItemInput>) =>
+    requestJson<{ item: Item }>(`/api/items/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteItem: (id: string, hard = false) =>
+    requestJson<{ ok: boolean }>(`/api/items/${id}${hard ? '?hard=true' : ''}`, {
+      method: 'DELETE',
+    }),
+
+  // Triggers
+  listTriggers: (status?: string) =>
+    requestJson<{ triggers: Trigger[] }>(
+      `/api/triggers${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    ),
+  createTrigger: (input: CreateTriggerInput) =>
+    requestJson<{ trigger: Trigger }>('/api/triggers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  actOnTrigger: (id: string, action: TriggerAction) =>
+    requestJson<{ trigger: Trigger }>(`/api/triggers/${id}/action`, {
+      method: 'POST',
+      body: JSON.stringify(action),
+    }),
+  deleteTrigger: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/triggers/${id}`, { method: 'DELETE' }),
+
+  // Profile & Memories
+  getProfile: () =>
+    requestJson<{
+      sections: UserProfileSection[];
+      markdown: string;
+      tokenEstimate: number;
+      maxTokens: number;
+    }>('/api/profile'),
+  updateProfileSection: (section: ProfileSectionKey, entries: ProfileEntry[]) =>
+    requestJson<{ section: UserProfileSection }>(`/api/profile/${section}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ entries }),
+    }),
+  listMemories: (params?: { status?: string; category?: string; q?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.category) sp.set('category', params.category);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return requestJson<{ memories: Memory[] }>(`/api/memories${qs ? `?${qs}` : ''}`);
+  },
+  createMemory: (input: CreateMemoryInput) =>
+    requestJson<{ memory: Memory }>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateMemory: (
+    id: string,
+    patch: Partial<{ category: Memory['category']; content: string; importance: number }>,
+  ) =>
+    requestJson<{ memory: Memory }>(`/api/memories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteMemory: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/memories/${id}`, { method: 'DELETE' }),
+  consolidateMemories: (conversationId?: string) =>
+    requestJson<{
+      results: Array<{
+        conversationId: string;
+        added: number;
+        updated: number;
+        superseded: number;
+        profileUpdated: boolean;
+      }>;
+    }>('/api/memories/consolidate', {
+      method: 'POST',
+      body: JSON.stringify({ conversationId }),
+    }),
+
+  // Settings
+  getSettings: () =>
+    requestJson<{ settings: AppSettings; hasConfiguredModel: boolean }>('/api/settings'),
+  updateSettings: (patch: Partial<AppSettings>) =>
+    requestJson<{ settings: AppSettings; hasConfiguredModel: boolean }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  testLLM: (provider: ProviderConfig, model?: string) =>
+    requestJson<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>(
+      '/api/settings/test-llm',
+      {
+        method: 'POST',
+        body: JSON.stringify({ provider, model }),
+      },
+    ),
+  testNotify: () =>
+    requestJson<{ ok: boolean; channels: string[] }>('/api/settings/test-notify', {
+      method: 'POST',
+    }),
+};

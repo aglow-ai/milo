@@ -1,7 +1,5 @@
-import { randomUUID } from 'node:crypto';
-
 export function generateId(prefix?: string): string {
-  const id = randomUUID().replace(/-/g, '');
+  const id = globalThis.crypto.randomUUID().replace(/-/g, '');
   return prefix ? `${prefix}_${id.slice(0, 16)}` : id;
 }
 
