@@ -19,16 +19,26 @@ import { useToast } from '../components/Toast.js';
 import { api } from '../lib/api.js';
 import { formatDateTimeShort } from '../lib/format.js';
 
+import type { ScheduleSubTab } from '../lib/router.js';
+
 interface SchedulePageProps {
+  subTab: ScheduleSubTab;
+  onChangeSubTab: (tab: ScheduleSubTab) => void;
   refreshSignal: number;
   onOpenQuickCreate: (kind: QuickCreateKind) => void;
 }
 
-type SubTab = 'events' | 'tasks' | 'reminders' | 'notes';
+type SubTab = ScheduleSubTab;
 
-export function SchedulePage({ refreshSignal, onOpenQuickCreate }: SchedulePageProps) {
+export function SchedulePage({
+  subTab,
+  onChangeSubTab,
+  refreshSignal,
+  onOpenQuickCreate,
+}: SchedulePageProps) {
   const { pushToast } = useToast();
-  const [tab, setTab] = useState<SubTab>('events');
+  const tab = subTab;
+  const setTab = onChangeSubTab;
   const [items, setItems] = useState<Item[]>([]);
   const [triggers, setTriggers] = useState<Trigger[]>([]);
   const [search, setSearch] = useState('');

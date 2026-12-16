@@ -39,6 +39,8 @@ import {
 interface ChatPageProps {
   health: HealthInfo | null;
   refreshSignal: number;
+  routeConversationId: string | null;
+  onSelectConversation: (id: string | null, replace?: boolean) => void;
   onNavigate: (tab: 'chat' | 'schedule' | 'memory' | 'settings') => void;
   onOpenQuickCreate: (kind: 'event' | 'task' | 'reminder' | 'note' | 'memory') => void;
 }
@@ -69,12 +71,14 @@ const STARTER_PROMPTS = [
 export function ChatPage({
   health,
   refreshSignal,
+  routeConversationId,
+  onSelectConversation,
   onNavigate,
   onOpenQuickCreate,
 }: ChatPageProps) {
   const { pushToast } = useToast();
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const activeConvId = routeConversationId;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [searchConv, setSearchConv] = useState('');
   const [input, setInput] = useState('');
@@ -93,6 +97,7 @@ export function ChatPage({
   const [upcomingTriggers, setUpcomingTriggers] = useState<Trigger[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
+  const skipNextLoadRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -100,14 +105,15 @@ export function ChatPage({
     try {
       const { conversations: list } = await api.listConversations();
       setConversations(list);
-      setActiveConvId((prev) => {
-        if (prev && list.some((c) => c.id === prev)) return prev;
-        return list[0]?.id ?? null;
-      });
+      if (routeConversationId && !list.some((c) => c.id === routeConversationId)) {
+        onSelectConversation(list[0]?.id ?? null, true);
+      } else if (!routeConversationId && list.length > 0) {
+        onSelectConversation(list[0].id, true);
+      }
     } catch {
       // handled silently on startup
     }
-  }, []);
+  }, [routeConversationId, onSelectConversation]);
 
   const loadGlanceData = useCallback(async () => {
     try {
@@ -139,6 +145,10 @@ export function ChatPage({
   }, [loadConversations, loadGlanceData, refreshSignal]);
 
   useEffect(() => {
+    if (skipNextLoadRef.current) {
+      skipNextLoadRef.current = false;
+      return;
+    }
     if (activeConvId) {
       void loadMessages(activeConvId);
     } else {
@@ -162,7 +172,7 @@ export function ChatPage({
     if (streaming) return;
     const { conversation } = await api.createConversation('新对话');
     setConversations((prev) => [conversation, ...prev]);
-    setActiveConvId(conversation.id);
+    onSelectConversation(conversation.id);
     setMessages([]);
     textareaRef.current?.focus();
   }
@@ -173,7 +183,7 @@ export function ChatPage({
     setConversations((prev) => prev.filter((c) => c.id !== id));
     if (activeConvId === id) {
       const next = conversations.find((c) => c.id !== id);
-      setActiveConvId(next?.id ?? null);
+      onSelectConversation(next?.id ?? null, true);
     }
     pushToast('已删除会话', 'info');
   }
@@ -186,7 +196,8 @@ export function ChatPage({
     if (!convId) {
       const { conversation } = await api.createConversation('新对话');
       setConversations((prev) => [conversation, ...prev]);
-      setActiveConvId(conversation.id);
+      skipNextLoadRef.current = true;
+      onSelectConversation(conversation.id, true);
       convId = conversation.id;
     }
 
@@ -368,7 +379,7 @@ export function ChatPage({
                 return (
                   <div
                     key={conv.id}
-                    onClick={() => setActiveConvId(conv.id)}
+                    onClick={() => onSelectConversation(conv.id)}
                     className="group flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 cursor-pointer transition"
                     style={{
                       background: active ? 'var(--bg-surface)' : 'transparent',

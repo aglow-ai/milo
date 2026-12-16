@@ -16,16 +16,16 @@ import {
 import { ReminderOverlay } from './components/ReminderOverlay.js';
 import { ToastProvider, useToast } from './components/Toast.js';
 import { type HealthInfo, api } from './lib/api.js';
+import { type NavTab, routeToPath, useAppRouter } from './lib/router.js';
 import { ChatPage } from './pages/ChatPage.js';
 import { MemoryPage } from './pages/MemoryPage.js';
 import { SchedulePage } from './pages/SchedulePage.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 
-type NavTab = 'chat' | 'schedule' | 'memory' | 'settings';
-
 function MiloShell() {
   const { pushToast } = useToast();
-  const [tab, setTab] = useState<NavTab>('chat');
+  const { route, navigate } = useAppRouter();
+  const tab = route.page;
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem('milo-theme');
     return saved === 'dark';
@@ -179,12 +179,24 @@ function MiloShell() {
           <div className="space-y-1">
             {navItems.map(({ id, label, Icon, badge }) => {
               const active = tab === id;
+              const href =
+                id === 'chat'
+                  ? '/chat'
+                  : id === 'schedule'
+                    ? '/schedule'
+                    : id === 'memory'
+                      ? '/memory'
+                      : '/settings';
               return (
-                <button
+                <a
                   key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className="relative flex w-full items-center justify-center lg:justify-between rounded-xl px-2.5 py-2.5 text-[13.5px] font-medium transition cursor-pointer"
+                  href={href}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigate(href);
+                  }}
+                  className="relative flex w-full items-center justify-center lg:justify-between rounded-xl px-2.5 py-2.5 text-[13.5px] font-medium transition cursor-pointer no-underline"
                   style={{
                     background: active ? 'var(--bg-surface)' : 'transparent',
                     color: active ? 'var(--accent)' : 'var(--text-secondary)',
@@ -213,7 +225,7 @@ function MiloShell() {
                       </span>
                     </>
                   )}
-                </button>
+                </a>
               );
             })}
           </div>
@@ -268,28 +280,34 @@ function MiloShell() {
 
       {/* Main Content Workspace */}
       <main className="min-w-0 flex-1 overflow-hidden">
-        {tab === 'chat' && (
+        {route.page === 'chat' && (
           <ChatPage
             health={health}
             refreshSignal={refreshSignal}
-            onNavigate={setTab}
+            routeConversationId={route.conversationId}
+            onSelectConversation={(convId, replace) =>
+              navigate({ page: 'chat', conversationId: convId }, { replace })
+            }
+            onNavigate={(nextTab) => navigate(routeToPath(nextTab === 'schedule' ? { page: 'schedule', subTab: 'events' } : nextTab === 'chat' ? { page: 'chat', conversationId: null } : { page: nextTab }))}
             onOpenQuickCreate={(kind) => setQuickCreate({ open: true, kind })}
           />
         )}
-        {tab === 'schedule' && (
+        {route.page === 'schedule' && (
           <SchedulePage
+            subTab={route.subTab}
+            onChangeSubTab={(subTab) => navigate({ page: 'schedule', subTab })}
             refreshSignal={refreshSignal}
             onOpenQuickCreate={(kind) => setQuickCreate({ open: true, kind })}
           />
         )}
-        {tab === 'memory' && (
+        {route.page === 'memory' && (
           <MemoryPage
             refreshSignal={refreshSignal}
             hasConfiguredModel={Boolean(health?.hasConfiguredModel)}
             onOpenQuickCreate={(kind) => setQuickCreate({ open: true, kind })}
           />
         )}
-        {tab === 'settings' && (
+        {route.page === 'settings' && (
           <SettingsPage onSettingsUpdated={() => setRefreshSignal((s) => s + 1)} />
         )}
       </main>

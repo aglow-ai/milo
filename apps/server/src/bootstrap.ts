@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serveStatic } from '@hono/node-server/serve-static';
@@ -486,13 +486,19 @@ export function createMiloServer(options?: { dbPath?: string; serveWebDist?: boo
     return c.json(res);
   });
 
-  // Optional static Web UI serving for single-process production mode
+  // Optional static Web UI serving for single-process production mode (with SPA deep-link fallback)
   if (options?.serveWebDist !== false) {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDist = resolve(here, '../../web/dist');
-    if (existsSync(webDist)) {
-      app.use('/*', serveStatic({ root: webDist }));
-      app.get('*', serveStatic({ root: webDist, path: 'index.html' }));
+    const indexHtmlPath = resolve(webDist, 'index.html');
+    if (existsSync(indexHtmlPath)) {
+      app.use('/assets/*', serveStatic({ root: webDist }));
+      app.get('*', (c) => {
+        if (c.req.path.startsWith('/api/')) {
+          return c.json({ error: 'NOT_FOUND', message: 'API route not found' }, 404);
+        }
+        return c.html(readFileSync(indexHtmlPath, 'utf-8'));
+      });
     }
   }
 
