@@ -21,6 +21,11 @@ import type {
   WebToolsSettings,
 } from '@milo/shared';
 
+export interface RunningRunInfo {
+  status: string;
+  startedAt: number;
+}
+
 export interface ActiveRunSnapshot {
   conversationId: string;
   text: string;
@@ -83,7 +88,11 @@ export const api = {
   getHealth: () => requestJson<HealthInfo>('/api/health'),
 
   // Conversations
-  listConversations: () => requestJson<{ conversations: Conversation[] }>('/api/conversations'),
+  listConversations: () =>
+    requestJson<{
+      conversations: Conversation[];
+      runningRuns?: Record<string, RunningRunInfo>;
+    }>('/api/conversations'),
   createConversation: (title?: string) =>
     requestJson<{ conversation: Conversation }>('/api/conversations', {
       method: 'POST',

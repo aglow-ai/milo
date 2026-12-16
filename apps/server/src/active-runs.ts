@@ -47,6 +47,19 @@ export class ActiveRunManager {
     };
   }
 
+  getRunningSummary(): Record<string, { status: string; startedAt: number }> {
+    const summary: Record<string, { status: string; startedAt: number }> = {};
+    for (const [id, entry] of this.runs) {
+      if (!entry.finished) {
+        summary[id] = {
+          status: entry.status || (entry.text ? '正在生成回复...' : '思考中...'),
+          startedAt: entry.startedAt,
+        };
+      }
+    }
+    return summary;
+  }
+
   startRun(params: {
     conversationId: string;
     content: string;

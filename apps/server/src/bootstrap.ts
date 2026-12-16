@@ -173,7 +173,7 @@ export function createMiloServer(options?: {
   // ==================== Conversations ====================
   app.get('/api/conversations', (c) => {
     const conversations = db.conversations.list(100);
-    return c.json({ conversations });
+    return c.json({ conversations, runningRuns: activeRuns.getRunningSummary() });
   });
 
   app.post('/api/conversations', async (c) => {
@@ -259,8 +259,12 @@ export function createMiloServer(options?: {
           onDataChanged: (scope) => {
             eventHub.broadcast({ type: 'data_changed', scope });
           },
-          onRunFinished: finishStream,
+          onRunFinished: () => {
+            eventHub.broadcast({ type: 'data_changed', scope: 'conversations' });
+            finishStream();
+          },
         });
+        eventHub.broadcast({ type: 'data_changed', scope: 'conversations' });
 
         stream.onAbort(() => {
           unsubscribe();

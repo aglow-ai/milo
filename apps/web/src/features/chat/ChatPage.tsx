@@ -67,6 +67,7 @@ export function ChatPage() {
       {showLeftSidebar && (
         <ConversationSidebar
           conversations={chat.conversations}
+          runningRuns={chat.runningRuns}
           activeConvId={chat.activeConvId}
           onSelect={(id) => chat.selectConversation(id)}
           onNewChat={() => void chat.createNewChat()}

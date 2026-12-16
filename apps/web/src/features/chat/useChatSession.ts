@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import type { ChatMessage, ChatStreamEvent, Conversation, ToolActionCard } from '@milo/shared';
 import { useToast } from '../../components/Toast.js';
-import { api } from '../../lib/api.js';
+import { type RunningRunInfo, api } from '../../lib/api.js';
 
 export function useChatSession(refreshSignal: number, onGlanceRefresh: () => void) {
   const { conversationId } = useParams<{ conversationId?: string }>();
@@ -10,6 +10,7 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
   const { pushToast } = useToast();
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [runningRuns, setRunningRuns] = useState<Record<string, RunningRunInfo>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState('');
@@ -41,8 +42,11 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
 
   const loadConversations = useCallback(async () => {
     try {
-      const { conversations: list } = await api.listConversations();
+      const { conversations: list, runningRuns: running } = await api.listConversations();
       setConversations(list);
+      if (running) {
+        setRunningRuns(running);
+      }
       const currentId = activeConvIdRef.current;
       if (currentId && !list.some((c) => c.id === currentId)) {
         selectConversation(list[0]?.id ?? null, true);
@@ -58,6 +62,29 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
   loadConversationsRef.current = loadConversations;
 
   const handleStreamEvent = useCallback((convId: string, ev: ChatStreamEvent) => {
+    if (ev.type === 'status') {
+      setRunningRuns((prev) => ({
+        ...prev,
+        [convId]: {
+          status: ev.message || '正在生成回复...',
+          startedAt: prev[convId]?.startedAt ?? Date.now(),
+        },
+      }));
+    } else if (ev.type === 'token') {
+      setRunningRuns((prev) =>
+        prev[convId]
+          ? { ...prev, [convId]: { ...prev[convId], status: '正在生成回复...' } }
+          : prev,
+      );
+    } else if (ev.type === 'done' || ev.type === 'error') {
+      setRunningRuns((prev) => {
+        if (!(convId in prev)) return prev;
+        const next = { ...prev };
+        delete next[convId];
+        return next;
+      });
+    }
+
     if (activeConvIdRef.current !== convId) return;
     if (ev.type === 'status') {
       setStatusLabel(ev.message);
@@ -245,6 +272,10 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
       setStreamText('');
       setStreamCards([]);
       setStatusLabel('思考中...');
+      setRunningRuns((prev) => ({
+        ...prev,
+        [convId]: { status: '思考中...', startedAt: Date.now() },
+      }));
 
       viewAbortRef.current?.abort();
       const controller = new AbortController();
@@ -277,6 +308,12 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
   const stopStreaming = useCallback(() => {
     if (activeConvId) {
       void api.stopConversation(activeConvId).catch(() => {});
+      setRunningRuns((prev) => {
+        if (!(activeConvId in prev)) return prev;
+        const next = { ...prev };
+        delete next[activeConvId];
+        return next;
+      });
     }
     viewAbortRef.current?.abort();
     viewAbortRef.current = null;
@@ -324,6 +361,7 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
 
   return {
     conversations,
+    runningRuns,
     activeConvId,
     activeConv,
     messages,

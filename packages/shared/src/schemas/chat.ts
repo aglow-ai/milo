@@ -83,4 +83,4 @@ export type GlobalStreamEvent =
   | { type: 'reminder_fired'; trigger: z.infer<typeof TriggerSchema>; catchupCount?: number }
   | { type: 'reminder_catchup'; triggers: Array<z.infer<typeof TriggerSchema>> }
   | { type: 'memory_consolidated'; conversationId: string; added: number; updated: number; superseded: number }
-  | { type: 'data_changed'; scope: 'items' | 'triggers' | 'memories' | 'profile' };
+  | { type: 'data_changed'; scope: 'items' | 'triggers' | 'memories' | 'profile' | 'conversations' };
