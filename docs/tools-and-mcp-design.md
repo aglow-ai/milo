@@ -108,9 +108,13 @@ export interface RegisteredTool {
 3. **与记忆护栏闭环**：延续 `@milo/memory` 的 `trust_level` 机制，外部来源内容严禁自动覆写 L1 核心画像。
 4. **高风险操作审批预留（Phase 2）**：对标记为 `riskLevel: 'destructive'` 或用户勾选“需人工确认”的 MCP 写工具，Orchestrator 可挂起执行并通过 SSE 推送「待确认执行卡片」，用户点击批准后再真正调用。
 
-### 3.5 工具数量膨胀保护
-- **Phase 1**：通过单工具勾选开关，将常驻工具控制在 ~20 个以内，兼顾准确率与成本。
-- **Phase 2（Deferred Tool Loading）**：当启用工具总数超过阈值（如 > 25 个）时，仅常驻核心工具 + `search_tools` 元工具，其余长尾 MCP 工具按需检索后再动态注入本轮 `tools`。
+### 3.5 工具数量膨胀保护（KV-Cache 友好）
+- **为什么禁止动态修改顶层 `tools` 数组**：在 OpenAI / Claude / Gemini 推理引擎中，KV-Cache 前缀顺序为 `[tools 定义] → [System Prompt] → [历史 messages]`。若在对话中途动态往顶层 `tools` 数组增删工具，会直接击穿整段 Prompt Prefix Cache，导致系统提示词与长对话历史全量重算。
+- **Phase 1（工具数 ≤ 20）**：通过单工具勾选开关裁剪无用工具，直接平铺进固定顶层 `tools`（零额外跳数，体验最快）。
+- **Phase 2（工具数 > 20：静态双元工具模式 `search_tools` + `call_tool`）**：
+  - 顶层 `tools` 数组在会话期间**严格保持不可变（Immutable Prefix）**，仅固定常驻高频核心工具（日程/任务/提醒/记忆/Web）+ 两个元工具：`search_tools` 与 `call_tool`；
+  - 模型需要长尾 MCP 能力时调用 `search_tools(query)`，命中的工具名称、说明与 JSON Schema 作为普通 `role: 'tool'` 消息**追加在对话尾部**（Append-Only，100% 保持 Prefix Cache 命中）；
+  - 模型读取尾部 Schema 后，通过 `call_tool({ name, arguments })` 转发至 `ToolRegistry` 执行（后端用该工具的 JSON Schema 严格校验参数，失败时返回字段级错误供模型自纠正），全厂商 100% 通用。
 
 ---
 
@@ -279,6 +283,6 @@ flowchart LR
 2. 禁用其中某几个工具后，模型仅能看到剩余已启用工具；
 3. 故意填入错误命令导致某个 MCP 启动失败时，仅该卡片显示报错，Milo 对话、日程与提醒完全不受影响。
 
-### Stage 3（进阶）：Deferred Tool Loading & 敏感写操作审批
-- 启用工具超 25 个时自动切换为按需检索工具定义，控制每轮 Token 成本；
+### Stage 3（进阶）：静态双元工具路由（`search_tools` + `call_tool`）& 敏感写操作审批
+- 启用工具超过 20 个时自动切换为固定 `tools` 前缀 + `search_tools`（尾部追加 Schema，不击穿 Prefix Cache）+ `call_tool`（后端 Schema 校验并转发）模式；
 - 对高风险外部 MCP 写操作支持「执行前弹卡片向用户确认」。
