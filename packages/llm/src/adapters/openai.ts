@@ -82,19 +82,47 @@ export class OpenAIAdapter implements LLMProvider {
       const messages = this.mapMessages(request);
       const tools = this.mapTools(request);
 
-      const stream = await this.client.chat.completions.create(
-        {
-          model: request.model,
-          messages,
-          tools,
-          temperature: request.temperature,
-          max_tokens: request.maxTokens,
-          stream: true,
-          response_format:
-            request.responseFormat?.type === 'json' ? { type: 'json_object' } : undefined,
-        },
-        { signal: request.signal },
-      );
+      const basePayload = {
+        model: request.model,
+        messages,
+        tools,
+        temperature: request.temperature,
+        stream: true as const,
+        response_format:
+          request.responseFormat?.type === 'json' ? ({ type: 'json_object' } as const) : undefined,
+      };
+
+      const useCompletionTokens = /^(o[1-9]|gpt-5|gpt-6)/i.test(request.model);
+      let stream;
+      try {
+        stream = await this.client.chat.completions.create(
+          {
+            ...basePayload,
+            ...(request.maxTokens
+              ? useCompletionTokens
+                ? { max_completion_tokens: request.maxTokens }
+                : { max_tokens: request.maxTokens }
+              : {}),
+          },
+          { signal: request.signal },
+        );
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+        if (msg.includes('max_tokens') || msg.includes('max_completion_tokens') || msg.includes('temperature')) {
+          stream = await this.client.chat.completions.create(
+            {
+              model: request.model,
+              messages,
+              tools,
+              stream: true,
+              ...(request.maxTokens ? { max_completion_tokens: request.maxTokens } : {}),
+            },
+            { signal: request.signal },
+          );
+        } else {
+          throw firstErr;
+        }
+      }
 
       const pendingToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
       let finishReason: string | undefined;
@@ -174,8 +202,7 @@ export class OpenAIAdapter implements LLMProvider {
       const res = await this.chatComplete({
         model,
         messages: [{ role: 'user', content: 'Reply with OK only.' }],
-        maxTokens: 16,
-        temperature: 0,
+        maxTokens: 32,
       });
       return { ok: true, latencyMs: Date.now() - start, reply: res.text.trim() };
     } catch (err) {
