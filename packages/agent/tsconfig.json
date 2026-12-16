@@ -10,7 +10,9 @@
     { "path": "../db" },
     { "path": "../llm" },
     { "path": "../memory" },
-    { "path": "../scheduler" }
+    { "path": "../scheduler" },
+    { "path": "../web-tools" },
+    { "path": "../mcp" }
   ],
   "include": ["src"]
 }

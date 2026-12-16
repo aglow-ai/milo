@@ -2,6 +2,7 @@ import {
   type AppSettings,
   AppSettingsSchema,
   DEFAULT_APP_SETTINGS,
+  DEFAULT_TOOLS_SETTINGS,
 } from '@milo/shared';
 import type { SqliteClient } from '../sqlite.js';
 
@@ -44,6 +45,16 @@ export class SettingsRepo {
         ...DEFAULT_APP_SETTINGS.contextBudget,
         ...(stored.contextBudget ?? {}),
       },
+      tools: {
+        ...DEFAULT_TOOLS_SETTINGS,
+        ...(stored.tools ?? {}),
+        web: {
+          ...DEFAULT_TOOLS_SETTINGS.web,
+          ...(stored.tools?.web ?? {}),
+        },
+        mcpServers: stored.tools?.mcpServers ?? DEFAULT_TOOLS_SETTINGS.mcpServers,
+        disabledCoreTools: stored.tools?.disabledCoreTools ?? DEFAULT_TOOLS_SETTINGS.disabledCoreTools,
+      },
     });
   }
 
@@ -59,6 +70,16 @@ export class SettingsRepo {
       contextBudget: {
         ...current.contextBudget,
         ...(patch.contextBudget ?? {}),
+      },
+      tools: {
+        ...current.tools,
+        ...(patch.tools ?? {}),
+        web: {
+          ...current.tools.web,
+          ...(patch.tools?.web ?? {}),
+        },
+        mcpServers: patch.tools?.mcpServers ?? current.tools.mcpServers,
+        disabledCoreTools: patch.tools?.disabledCoreTools ?? current.tools.disabledCoreTools,
       },
     });
     this.setRaw(APP_SETTINGS_KEY, merged);

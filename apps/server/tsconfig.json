@@ -10,6 +10,8 @@
     { "path": "../../packages/llm" },
     { "path": "../../packages/memory" },
     { "path": "../../packages/scheduler" },
+    { "path": "../../packages/web-tools" },
+    { "path": "../../packages/mcp" },
     { "path": "../../packages/agent" }
   ],
   "include": ["src"]

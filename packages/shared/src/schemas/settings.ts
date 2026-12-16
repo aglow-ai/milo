@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEFAULT_TOOLS_SETTINGS, ToolsSettingsSchema } from './tools.js';
 
 export const LLMProviderTypeSchema = z.enum(['openai', 'gemini', 'anthropic']);
 export type LLMProviderType = z.infer<typeof LLMProviderTypeSchema>;
@@ -46,6 +47,7 @@ export const AppSettingsSchema = z.object({
   liteSlot: ModelSlotSchema.nullable().default(null),
   notifications: NotificationSettingsSchema.default({}),
   contextBudget: ContextBudgetSettingsSchema.default({}),
+  tools: ToolsSettingsSchema.default(DEFAULT_TOOLS_SETTINGS),
 });
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 
@@ -100,4 +102,5 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     recentTurnsToKeep: 8,
     sleepIdleMinutes: 3,
   },
+  tools: DEFAULT_TOOLS_SETTINGS,
 };
