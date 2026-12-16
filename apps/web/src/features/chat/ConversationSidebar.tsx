@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { MessageSquarePlus, Search, Trash2 } from 'lucide-react';
+import { Loader2, MessageSquarePlus, Search, Trash2 } from 'lucide-react';
 import type { Conversation } from '@milo/shared';
 import type { RunningRunInfo } from '../../lib/api.js';
 import { formatRelativeTime } from '../../lib/format.js';
@@ -65,7 +65,7 @@ export function ConversationSidebar({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
+      <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
         {filtered.length === 0 ? (
           <p className="px-3 py-8 text-center text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
             暂无历史会话
@@ -80,70 +80,34 @@ export function ConversationSidebar({
               <div
                 key={conv.id}
                 onClick={() => onSelect(conv.id)}
-                className="group flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 cursor-pointer transition"
+                className="group flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 cursor-pointer transition"
                 style={{
-                  background: active
-                    ? 'var(--bg-surface)'
-                    : isRunning
-                      ? 'var(--accent-soft)'
-                      : 'transparent',
-                  borderColor: isRunning
-                    ? 'var(--accent-ring)'
-                    : active
-                      ? 'var(--border-subtle)'
-                      : 'transparent',
+                  background: active ? 'var(--bg-surface)' : 'transparent',
                   boxShadow: active ? 'var(--shadow-card)' : 'none',
                 }}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    {isRunning && (
-                      <span className="relative flex h-2 w-2 shrink-0" title="正在回复中">
-                        <span
-                          className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"
-                          style={{ background: 'var(--accent)' }}
-                        />
-                        <span
-                          className="relative inline-flex h-2 w-2 rounded-full"
-                          style={{ background: 'var(--accent)' }}
-                        />
-                      </span>
-                    )}
-                    <p
-                      className="truncate text-[13px] font-medium"
-                      style={{
-                        color: active || isRunning ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      {conv.title}
-                    </p>
-                  </div>
-
-                  <div className="mt-0.5 flex items-center gap-1.5 min-w-0">
-                    {isRunning ? (
-                      <span
-                        className="truncate text-[11px] font-medium"
-                        style={{ color: 'var(--accent)' }}
-                      >
-                        {runInfo.status || '正在回复...'}
-                      </span>
-                    ) : (
-                      <p className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                        {formatRelativeTime(conv.updated_at)}
-                      </p>
-                    )}
-                  </div>
+                  <p
+                    className="truncate text-[13px] font-medium"
+                    style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+                  >
+                    {conv.title}
+                  </p>
+                  <p className="mt-0.5 text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                    {formatRelativeTime(conv.updated_at)}
+                  </p>
                 </div>
 
                 {isRunning ? (
                   <span
-                    className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                    style={{
-                      background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                      color: 'var(--accent)',
-                    }}
+                    className="shrink-0 p-1"
+                    title={runInfo.status || '正在回复...'}
+                    aria-label="正在回复"
                   >
-                    回复中
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin"
+                      style={{ color: 'var(--accent)' }}
+                    />
                   </span>
                 ) : (
                   <button
