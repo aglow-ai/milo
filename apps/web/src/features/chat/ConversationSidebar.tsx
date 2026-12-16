@@ -29,8 +29,6 @@ export function ConversationSidebar({
     return conversations.filter((c) => c.title.toLowerCase().includes(q));
   }, [conversations, search]);
 
-  const runningCount = Object.keys(runningRuns).length;
-
   return (
     <aside
       className="hidden md:flex w-[252px] shrink-0 flex-col border-r"
@@ -65,25 +63,6 @@ export function ConversationSidebar({
             }}
           />
         </div>
-
-        {runningCount > 0 && (
-          <div
-            className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium"
-            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-          >
-            <span className="relative flex h-2 w-2 shrink-0">
-              <span
-                className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"
-                style={{ background: 'var(--accent)' }}
-              />
-              <span
-                className="relative inline-flex h-2 w-2 rounded-full"
-                style={{ background: 'var(--accent)' }}
-              />
-            </span>
-            <span>{runningCount} 个对话正在后台回复</span>
-          </div>
-        )}
       </div>
 
       <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
