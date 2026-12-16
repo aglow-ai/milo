@@ -1,0 +1,26 @@
+{
+  "name": "@milo/agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@milo/db": "workspace:*",
+    "@milo/llm": "workspace:*",
+    "@milo/memory": "workspace:*",
+    "@milo/scheduler": "workspace:*",
+    "@milo/shared": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

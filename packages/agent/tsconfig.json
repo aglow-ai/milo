@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "composite": true
+  },
+  "references": [
+    { "path": "../shared" },
+    { "path": "../db" },
+    { "path": "../llm" },
+    { "path": "../memory" },
+    { "path": "../scheduler" }
+  ],
+  "include": ["src"]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "milo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @milo/server --filter @milo/web dev",
+    "dev:server": "pnpm --filter @milo/server dev",
+    "dev:web": "pnpm --filter @milo/web dev",
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "pnpm --filter @milo/server start"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}
