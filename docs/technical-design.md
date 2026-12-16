@@ -10,7 +10,7 @@
 
 针对个人助手场景中常见的三大工程陷阱——**业务表与 Agent Tool 持续膨胀**、**主链路写记忆导致的延迟与脏数据**、**重型向量/图数据库带来的运维与 Embedding 成本**——本方案确立以下 5 项核心架构决策：
 
-1. **单文件 SQLite 底座（Zero-Ops, Zero-Embedding-Required）**：全量业务状态、记忆数据与 FTS5 全文索引统一落在单个本地 SQLite 文件中；仅需配置一个 OpenAI 兼容 Chat 接口即可完整运行，不强制依赖 Embedding 服务或外部数据库。
+1. **单文件 SQLite 底座（Zero-Ops, Zero-Embedding-Required）**：全量业务状态、记忆数据与 FTS5 全文索引统一落在单个本地 SQLite 文件中；仅需配置任意一家支持的 Chat 模型接口（OpenAI 兼容 / Google Gemini / Anthropic Claude）即可完整运行，不强制依赖 Embedding 服务或外部数据库。
 2. **极简能力原语模型（Anti-Bloat Primitives）**：不按业务名词持续建表，将数据层收敛为 **7 张稳定核心表**（`conversations`、`messages`、`user_profile`、`memories`、`items`、`item_links`、`triggers`），未来扩展新实体类型零表结构迁移。
 3. **SAG-Mem 无 Embedding 多跳检索 + L1 常驻画像**：全量对话零模型成本写入 SQLite FTS5 保证细节不失真；常规对话靠 L1 画像 + 单跳快检实现低延迟；复杂跨会话回忆按需触发 **SAG2（Query Expansion → Search → Judge → Expand）** 多跳检索引擎。
 4. **热冷路径分离（Sleep-Time Compute）+ 双时态记忆**：对话热路径专注低延迟响应与显式工具调用；记忆提炼、双时态冲突消解（`valid_from` / `valid_until` / `superseded_by`）、溯源分级与 L1 画像刷新下沉至后台冷路径异步执行。
@@ -56,7 +56,7 @@ flowchart TB
         end
     end
 
-    subgraph LLM["模型适配层 (OpenAI Compatible)"]
+    subgraph LLM["多厂商模型适配层 (OpenAI Compatible / Gemini / Claude)"]
         MainLLM["对话主模型 (Chat + Tool Use)"]
         LiteLLM["轻量模型 (可选, Judge 与 Sleep-Time 整理)"]
     end
@@ -351,7 +351,7 @@ sequenceDiagram
     participant Agent as Agent 编排器
     participant SAG as SAG-Mem 检索引擎
     participant DB as SQLite (FTS5 + Core)
-    participant LLM as OpenAI 兼容模型
+    participant LLM as 多厂商 LLM 适配层
     participant Sleep as Sleep-Time Worker
 
     User->>Agent: 发送消息
@@ -465,11 +465,29 @@ flowchart LR
 
 > **LLM 调用保护**：Tool Calling 循环设置最大步数上限（如 `max_steps = 6`），单工具执行异常时返回结构化错误信息交由模型优雅降级回复，防止死循环。
 
-### 5.3 模型适配层
-- 基于标准 OpenAI Chat Completions 协议（`baseURL` + `apiKey` + `model`），天然兼容 OpenAI、DeepSeek、OpenRouter、SiliconFlow、本地 Ollama 等。
-- 支持配置两套模型槽位：
-  - `primary_model`：负责主对话与 Tool Calling；
-  - `lite_model`（可选，默认回退至 `primary_model`）：负责 SAG2 Judge、Query Expansion、会话标题生成与 Sleep-Time 后台整理，显著降低成本。
+### 5.3 多厂商模型适配层（`@milo/llm`）
+
+为避免绑定单一模型协议，上层（`@milo/agent`、`@milo/memory`）完全面向统一的内部抽象 `LLMProvider` 编程，底层通过独立 Adapter 屏蔽 **OpenAI 兼容协议、Google Gemini、Anthropic Claude** 的协议差异。
+
+#### 1. 统一抽象契约
+- `chatStream(req: UnifiedChatRequest): AsyncIterable<UnifiedStreamEvent>`：统一产出 `text_delta`、`tool_call_delta`、`tool_call_done`、`usage`、`done` 事件。
+- `generateStructured<T>(req: UnifiedChatRequest, schema: ZodSchema<T>): Promise<T>`：供 SAG2 Judge、Query Expansion、Sleep-Time 事实提炼与冲突消解调用，内部自动完成各家结构化输出适配与 Zod 校验（解析失败时最多带错误提示重试 1 次）。
+- **统一错误归一化（`LLMError`）**：将三家不同的 HTTP/SDK 异常映射为统一错误码（`context_length_exceeded`、`rate_limited`、`auth_failed`、`invalid_request`、`network_error`），确保上层的 400 超限降级自愈和退避重试对所有厂商一致生效。
+
+#### 2. 三大协议差异映射（Adapter 内部消化）
+
+| 维度 | OpenAI 兼容（OpenAI / DeepSeek / OpenRouter / Ollama） | Google Gemini（`@google/genai`） | Anthropic Claude（`@anthropic-ai/sdk`） |
+| :--- | :--- | :--- | :--- |
+| **System 指令** | `messages` 首条 `role: 'system'` | 顶层 `systemInstruction` | 顶层独立 `system` 字段 |
+| **工具调用与结果** | `tool_calls` + `role: 'tool'` | `functionCall` / `functionResponse` parts（保留思考签名透传） | `tool_use` / `tool_result` content blocks（保证 `user`/`assistant` 严格交替） |
+| **结构化 JSON 输出** | `response_format` (`json_schema` / `json_object`) | `responseMimeType: 'application/json'` + `responseSchema` | 原生 Structured Outputs 或强制单 Tool Calling（`tool_choice`）兜底 |
+| **Prefix Cache 优化** | 依赖稳定前缀自动命中 | 隐式自动前缀缓存（超长上下文可选显式 Cache） | Adapter 在稳定前缀块与历史断点自动注入 `cache_control: { type: 'ephemeral' }` |
+| **自定义端点** | 支持任意 `baseURL` + `apiKey` | 支持官方 API Key / 自定义代理 `baseURL` | 支持官方 API Key / 自定义代理 `baseURL` |
+
+#### 3. 跨厂商双槽位路由（Model Router）
+系统支持在设置中维护多组 Provider 配置，并将模型能力按职责拆分为两个可**跨厂商混搭**的逻辑槽位：
+- **`primary_model`**：负责主对话、复杂推理与 Tool Calling（如 Claude Sonnet / Gemini Pro / GPT / DeepSeek）。
+- **`lite_model`**（可选，未配置时回退至 `primary_model`）：负责 SAG2 Judge、Query Expansion、会话标题生成与 Sleep-Time 后台整理（如 Gemini Flash / Claude Haiku / DeepSeek / 本地 Ollama），显著降低日常运行成本与后台延迟。
 
 ---
 
@@ -532,10 +550,56 @@ stateDiagram-v2
 | **后端框架** | Node.js 22 + Hono / Fastify + TypeScript | FastAPI + Python 3.13 (`uv`) |
 | **前端框架** | React + Vite + Tailwind CSS | React + Vite + Tailwind CSS |
 | **SQLite 与校验** | `better-sqlite3` + FTS5 + Zod + `Intl.Segmenter` 中文切词 | `sqlite3`/SQLAlchemy + FTS5 + Pydantic + `jieba` |
-| **AI 与 MCP SDK** | `openai` + `@modelcontextprotocol/sdk` | `openai` + `mcp` |
+| **AI 与 MCP SDK** | `openai` + `@google/genai` + `@anthropic-ai/sdk` + `@modelcontextprotocol/sdk` | `openai` + `google-genai` + `anthropic` + `mcp` |
 | **综合评价** | 前后端同语言共享类型契约，单仓库开发、联调、构建与常驻运行最顺滑 | 若后续计划深度定制 Python NLP/本地重排模型（如自训 JEV）则更顺手 |
 
-### 8.2 推荐目录结构（以方案 A Monorepo 为例）
+### 8.2 Monorepo 分包架构与依赖边界（以方案 A 为例）
+
+将核心子系统下沉至 `packages/`，使 `apps/server` 保持为极薄的 HTTP/SSE 网关与进程装配壳。这样每个核心引擎均可**独立单测、零循环依赖**，且未来扩展 CLI、macOS 菜单栏、IM Bot 或独立 MCP Memory Server 时可直接复用 `packages/*`。
+
+#### 分层包职责（6 个核心包 + 薄应用壳）
+
+| 层级 | 包名 | 核心职责 | 允许依赖 |
+| :--- | :--- | :--- | :--- |
+| **L0 契约层** | `@milo/shared` | 领域类型、Zod Schema（`items.props_json` 契约、SSE 事件协议、错误码）、时间/时区与 Token 估算工具 | 无 |
+| **L1 设施层** | `@milo/db` | SQLite（WAL）连接与 Migration、中文分词预处理（`Intl.Segmenter` + Bigram）、FTS5 检索封装、核心表 Repository | `shared` |
+| | `@milo/llm` | 多厂商模型适配（OpenAI 兼容 / Google Gemini / Anthropic Claude）、跨厂商 `primary`/`lite` 路由、统一流式/Tool/结构化输出与错误归一化 | `shared` |
+| **L2 引擎层** | `@milo/memory` | L1 核心画像管理（含 `trust_level` 护栏）、SAG-Mem 多跳检索（Search–Judge–Expand）、Sleep-Time 双时态整理与 Markdown 导出 | `shared`, `db`, `llm` |
+| | `@milo/scheduler` | `triggers` 持久化轮询（Tick + 事务防重锁）、RRULE 展开、Catch-up 离线补偿、`NotificationChannel` 分发器（macOS / SSE / Webhook） | `shared`, `db` |
+| | `@milo/agent` | Context Builder（分桶预算 / KV-Cache 排序 / Observation Masking / Pre-Compaction Flush）、10 个内置原语工具、Tool Loop 与 MCP 扩展槽 | `shared`, `db`, `llm`, `memory`, `scheduler` |
+| **L3 应用壳** | `apps/server` | 薄常驻网关：依赖装配（Bootstrap）、REST + SSE 路由、进程信号与后台定时器启停、托管 Web 静态产物 | `packages/*` |
+| | `apps/web` | React + Vite 前端界面（对话 / 日程与任务 / 记忆画像 / 设置） | `shared` |
+
+#### 包依赖关系（严格无环 DAG）
+
+```mermaid
+flowchart TD
+    server["apps/server (薄 HTTP+SSE 网关)"]
+    web["apps/web (React Web UI)"]
+    agent["@milo/agent (Context管理 / 工具 / Tool Loop)"]
+    memory["@milo/memory (L1画像 / SAG-Mem / Sleep-Time)"]
+    scheduler["@milo/scheduler (Tick / RRULE / Catch-up / 通知)"]
+    db["@milo/db (SQLite / 迁移 / 中文分词 / FTS5)"]
+    llm["@milo/llm (OpenAI / Gemini / Claude 多厂商适配)"]
+    shared["@milo/shared (类型 / Zod Schema / 协议契约)"]
+
+    server --> agent
+    server --> memory
+    server --> scheduler
+    server --> db
+    web --> shared
+    agent --> memory
+    agent --> scheduler
+    agent --> db
+    agent --> llm
+    memory --> db
+    memory --> llm
+    scheduler --> db
+    db --> shared
+    llm --> shared
+```
+
+#### 目录结构规划
 
 ```text
 Milo/
@@ -543,17 +607,43 @@ Milo/
 │   ├── requirements.md          # 产品需求文档 (PRD)
 │   └── technical-design.md      # 技术架构与详细设计
 ├── packages/
-│   └── shared/                  # 前后端共享类型、Zod Schema（items props / API 契约）
+│   ├── shared/                  # @milo/shared: 类型、Zod Schema、SSE 协议、Token/时间工具
+│   │   └── src/
+│   │       ├── schemas/         # items props / trigger / memory / api contracts
+│   │       └── utils/           # token-estimator / time / errors
+│   ├── db/                      # @milo/db: SQLite 引擎、迁移、分词与仓储
+│   │   └── src/
+│   │       ├── migrations/      # SQLite DDL 版本迁移脚本
+│   │       ├── fts/             # 中文分词 + Bigram + BM25 查询构造
+│   │       └── repos/           # conversations / messages / items / links / triggers / memories / profile
+│   ├── llm/                     # @milo/llm: 多厂商模型适配层
+│   │   └── src/
+│   │       ├── types.ts         # UnifiedChatRequest / UnifiedStreamEvent / LLMProvider 接口
+│   │       ├── errors.ts        # 跨厂商统一错误归一化 (LLMError)
+│   │       ├── router.ts        # primary / lite 跨厂商槽位路由
+│   │       ├── structured.ts    # 统一结构化 JSON 输出与 Zod 校验重试
+│   │       └── adapters/        # openai.ts / gemini.ts / anthropic.ts 原生协议适配器
+│   ├── memory/                  # @milo/memory: 独立记忆与 SAG-Mem 引擎（可复用于 MCP Server）
+│   │   └── src/
+│   │       ├── profile.ts       # L1 核心画像读取、1000t 封顶与 trust_level 护栏
+│   │       ├── sag-recall.ts    # Query Expansion + Search-Judge-Expand 多跳检索
+│   │       ├── sleep-worker.ts  # Sleep-Time 双时态提炼与 ADD/UPDATE/SUPERSEDE 消解
+│   │       └── exporter.ts      # 可读 Markdown 快照导出
+│   ├── scheduler/               # @milo/scheduler: 统一调度与多通道提醒
+│   │   └── src/
+│   │       ├── engine.ts        # Tick 轮询、事务防重、RRULE 展开、Catch-up 离线补偿
+│   │       └── channels/        # NotificationChannel 接口 + macOS / EventBus / Webhook 实现
+│   └── agent/                   # @milo/agent: Agent 编排与 Context 管理
+│       └── src/
+│           ├── context/         # 分桶预算、Prefix Cache 排序、Observation Masking、Pre-Compaction Flush
+│           ├── tools/           # 10 个内置原语工具定义与执行器
+│           ├── mcp/             # MCP Client 扩展槽 (Phase 3)
+│           └── orchestrator.ts  # 流式对话与 Tool Calling 执行环
 ├── apps/
-│   ├── server/                  # Milo Core 本地常驻服务
-│   │   ├── src/
-│   │   │   ├── db/              # SQLite 初始化、迁移、FTS5 分词封装
-│   │   │   ├── llm/             # OpenAI 兼容适配层、流式 Tool Calling 封装
-│   │   │   ├── memory/          # L1 画像、SAG-Mem 多跳检索、Sleep-Time Worker
-│   │   │   ├── domain/          # items / item_links 原语服务
-│   │   │   ├── scheduler/       # triggers 轮询调度、RRULE、Catch-up、通知分发
-│   │   │   ├── agent/           # Context Builder、内置 10 个原语工具、编排器
-│   │   │   └── routes/          # HTTP + SSE 路由
+│   ├── server/                  # 薄常驻服务壳：DI 装配、HTTP/SSE 路由、进程生命周期
+│   │   └── src/
+│   │       ├── bootstrap.ts
+│   │       └── routes/
 │   └── web/                     # React + Vite 前端界面
 │       └── src/
 │           ├── pages/           # Chat / Schedule & Tasks / Memory / Settings
@@ -580,4 +670,4 @@ Milo/
 
 1. **技术栈拍板**：采用 **方案 A（全栈 TypeScript）** 还是 **方案 B（Python FastAPI + React）**？
 2. **后台常驻方式**：Phase 1 先提供一键前台/后台启动脚本，还是同时提供 macOS `launchd` 开机自启安装脚本？
-3. **默认测试模型**：你在开发验收阶段准备用哪家 OpenAI 兼容端点（例如 OpenAI / DeepSeek / OpenRouter / 本地 Ollama）？便于我们在配置模板与 Prompt 兼容性上优先针对性调优。
+3. **默认测试模型**：你在开发验收阶段最先用于联调的是哪几家模型（如 Claude / Gemini / OpenAI / DeepSeek / 本地 Ollama）？便于我们在开发时优先验证对应 Adapter 的流式 Tool Calling 与 Prompt Caching 表现。
