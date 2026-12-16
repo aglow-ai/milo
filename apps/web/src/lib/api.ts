@@ -6,14 +6,18 @@ import type {
   CreateMemoryInput,
   CreateTriggerInput,
   Item,
+  McpServerConfig,
+  McpServerRuntimeStatus,
   Memory,
   ProfileEntry,
   ProfileSectionKey,
   ProviderConfig,
+  ToolSummaryInfo,
   Trigger,
   TriggerAction,
   UpsertItemInput,
   UserProfileSection,
+  WebToolsSettings,
 } from '@milo/shared';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -41,6 +45,28 @@ export interface HealthInfo {
     providerName: string;
     model: string;
   } | null;
+}
+
+export interface ToolsOverviewResponse {
+  core: ToolSummaryInfo[];
+  web: ToolSummaryInfo[];
+  mcp: ToolSummaryInfo[];
+  mcpServers: McpServerRuntimeStatus[];
+  totalEnabled: number;
+  directToolLimit: number;
+  usesSearchToolsFallback: boolean;
+  webSettings: WebToolsSettings;
+  disabledCoreTools: string[];
+  mcpConfigs: McpServerConfig[];
+}
+
+export interface WebSearchTestResult {
+  ok: boolean;
+  latencyMs: number;
+  providerUsed?: string;
+  summary?: string;
+  results?: Array<{ title: string; url: string; snippet: string; publishedAt?: string }>;
+  error?: string;
 }
 
 export const api = {
@@ -221,6 +247,48 @@ export const api = {
     ),
   testNotify: () =>
     requestJson<{ ok: boolean; channels: string[] }>('/api/settings/test-notify', {
+      method: 'POST',
+    }),
+
+  // Tools & MCP
+  getTools: () => requestJson<ToolsOverviewResponse>('/api/tools'),
+  testWebSearch: (web: WebToolsSettings, query?: string) =>
+    requestJson<WebSearchTestResult>('/api/tools/web/test', {
+      method: 'POST',
+      body: JSON.stringify({ web, query }),
+    }),
+  listMcpServers: () =>
+    requestJson<{ servers: McpServerConfig[]; statuses: McpServerRuntimeStatus[] }>(
+      '/api/mcp/servers',
+    ),
+  addMcpServer: (payload: McpServerConfig | { rawJson: string }) =>
+    requestJson<{
+      added: McpServerConfig[];
+      servers: McpServerConfig[];
+      statuses: McpServerRuntimeStatus[];
+    }>('/api/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateMcpServer: (id: string, patch: Partial<McpServerConfig>) =>
+    requestJson<{
+      server: McpServerConfig;
+      status: McpServerRuntimeStatus | null;
+      statuses: McpServerRuntimeStatus[];
+    }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteMcpServer: (id: string) =>
+    requestJson<{ ok: boolean; statuses: McpServerRuntimeStatus[] }>(
+      `/api/mcp/servers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  reconnectMcpServer: (id: string) =>
+    requestJson<{
+      status: McpServerRuntimeStatus | null;
+      statuses: McpServerRuntimeStatus[];
+    }>(`/api/mcp/servers/${encodeURIComponent(id)}/reconnect`, {
       method: 'POST',
     }),
 };
