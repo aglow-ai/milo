@@ -131,6 +131,12 @@ export class SleepConsolidator {
         .map((m) => `[${m.id}] ${m.role === 'user' ? '用户' : 'Milo'}: ${m.content.slice(0, 600)}`)
         .join('\n');
 
+      const existingProfileKeys = this.profileManager
+        .getAll()
+        .map((s) => `${s.section}: ${s.entries.map((e) => e.key).join('、')}`)
+        .filter((line) => !line.endsWith(': '))
+        .join(' | ');
+
       // Step 1: Extract structured candidate facts + scene keywords + lifecycle ttl_kind (1 LLM call)
       const extracted = await generateStructured(
         slot.provider,
@@ -144,9 +150,12 @@ export class SleepConsolidator {
             '2. 每条事实必须简洁独立、带清晰主语（如"用户父母60多岁，带父母出游不适合泡温泉，偏好轻松休闲节奏"），附带 source_message_id。',
             '3. 为每条事实生成 3~6 个高召回「场景触发词」keywords（如 ["父母","老人","旅游","出游","温泉","轻松","行程"]），覆盖用户未来可能用到的口语同义词。',
             '4. 区分生命周期 ttl_kind：permanent（居住地、家人、饮食偏好、职业习惯等长期属性）vs episodic（某次节日计划、短期项目、临时安排等阶段性上下文）。',
-            '5. 仅当属于最核心的长期画像属性时，才填写 profile_update（identity/preferences/routines/relationships/goals）。',
+            '5. 仅当属于最核心的长期画像属性时，才填写 profile_update（identity/preferences/routines/relationships/goals）。profile_update.key 必须使用 2~6 字简洁中文短语（严禁英文下划线 key）；若已有同义键名必须完全复用原键名以覆盖更新。',
+            existingProfileKeys ? `当前已有画像键名：${existingProfileKeys}` : '',
             '6. 若无值得记忆的内容，返回 {"facts": []}。',
-          ].join('\n'),
+          ]
+            .filter(Boolean)
+            .join('\n'),
           messages: [{ role: 'user', content: transcript }],
         },
         ExtractedFactSchema,

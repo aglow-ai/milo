@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Brain, Check, Edit3, History, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Brain, Check, Edit3, Search, Trash2 } from 'lucide-react';
 import type { Memory, MemoryCategory } from '@milo/shared';
 import { formatDateTimeShort } from '../../lib/format.js';
 
@@ -9,16 +9,15 @@ const CATEGORY_LABELS: Record<MemoryCategory, string> = {
   habit: '习惯',
   relationship: '人物',
   decision: '决定',
-  context: '背景',
+  context: '动态',
 };
 
 interface MemoryLibraryProps {
   memories: Memory[];
+  mode: 'active' | 'superseded';
   query: string;
-  statusFilter: 'active' | 'superseded' | 'all';
   categoryFilter: MemoryCategory | '';
   onQueryChange: (q: string) => void;
-  onStatusChange: (s: 'active' | 'superseded' | 'all') => void;
   onCategoryChange: (c: MemoryCategory | '') => void;
   onEdit: (id: string, content: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -26,17 +25,22 @@ interface MemoryLibraryProps {
 
 export function MemoryLibrary({
   memories,
+  mode,
   query,
-  statusFilter,
   categoryFilter,
   onQueryChange,
-  onStatusChange,
   onCategoryChange,
   onEdit,
   onDelete,
 }: MemoryLibraryProps) {
+  const [ttlFilter, setTtlFilter] = useState<'all' | 'permanent' | 'episodic'>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+
+  const filtered = useMemo(() => {
+    if (mode === 'superseded' || ttlFilter === 'all') return memories;
+    return memories.filter((m) => m.ttl_kind === ttlFilter);
+  }, [memories, mode, ttlFilter]);
 
   async function saveEdit(id: string) {
     if (!editingText.trim()) return;
@@ -45,87 +49,80 @@ export function MemoryLibrary({
   }
 
   return (
-    <section className="lg:col-span-7 space-y-4">
-      <div
-        className="rounded-2xl border p-4 space-y-3"
-        style={{
-          background: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-          boxShadow: 'var(--shadow-card)',
-        }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Brain className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <h2 className="text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              L2 双时态长期记忆（{memories.length}）
-            </h2>
+    <div className="space-y-4">
+      {/* Compact Search & Filter Toolbar */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[220px]">
+            <Search
+              className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4"
+              style={{ color: 'var(--text-muted)' }}
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => onQueryChange(e.target.value)}
+              placeholder="搜索记忆内容或关键词..."
+              className="w-full rounded-xl border py-2 pl-10 pr-3.5 text-[13.5px] outline-none"
+              style={{
+                background: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            />
           </div>
-          <div className="inline-flex rounded-lg p-0.5 text-[12px]" style={{ background: 'var(--bg-sidebar)' }}>
-            {(
-              [
-                ['active', '活跃记忆'],
-                ['superseded', '历史演进'],
-                ['all', '全部'],
-              ] as const
-            ).map(([st, label]) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => onStatusChange(st)}
-                className="rounded-md px-2.5 py-1 font-medium transition cursor-pointer"
-                style={{
-                  background: statusFilter === st ? 'var(--bg-surface)' : 'transparent',
-                  color: statusFilter === st ? 'var(--text-primary)' : 'var(--text-secondary)',
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+
+          {mode === 'active' && (
+            <div
+              className="inline-flex rounded-xl border p-0.5 text-[12.5px]"
+              style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
+            >
+              {(
+                [
+                  ['all', '全部'],
+                  ['permanent', '长期稳定'],
+                  ['episodic', '近期动态'],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setTtlFilter(val)}
+                  className="rounded-lg px-3 py-1.5 font-medium transition cursor-pointer"
+                  style={{
+                    background: ttlFilter === val ? 'var(--bg-surface)' : 'transparent',
+                    color: ttlFilter === val ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    boxShadow: ttlFilter === val ? 'var(--shadow-card)' : 'none',
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5"
-            style={{ color: 'var(--text-muted)' }}
-          />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => onQueryChange(e.target.value)}
-            placeholder="SQLite FTS5 全文搜索记忆内容..."
-            className="w-full rounded-xl border py-2 pl-9 pr-3 text-[13px] outline-none"
-            style={{
-              background: 'var(--bg-canvas)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-          />
-        </div>
-
+        {/* Minimal Category Filter */}
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => onCategoryChange('')}
-            className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer"
+            className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition cursor-pointer"
             style={{
               background: categoryFilter === '' ? 'var(--accent-soft)' : 'transparent',
-              borderColor: categoryFilter === '' ? 'var(--accent)' : 'var(--border-subtle)',
               color: categoryFilter === '' ? 'var(--accent)' : 'var(--text-secondary)',
             }}
           >
-            全部类别
+            全部分类
           </button>
           {(Object.keys(CATEGORY_LABELS) as MemoryCategory[]).map((cat) => (
             <button
               key={cat}
               type="button"
               onClick={() => onCategoryChange(cat)}
-              className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer"
+              className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition cursor-pointer"
               style={{
                 background: categoryFilter === cat ? 'var(--accent-soft)' : 'transparent',
-                borderColor: categoryFilter === cat ? 'var(--accent)' : 'var(--border-subtle)',
                 color: categoryFilter === cat ? 'var(--accent)' : 'var(--text-secondary)',
               }}
             >
@@ -135,106 +132,52 @@ export function MemoryLibrary({
         </div>
       </div>
 
-      {memories.length === 0 ? (
+      {/* Unified Hairline List Surface */}
+      {filtered.length === 0 ? (
         <div
           className="flex flex-col items-center justify-center rounded-2xl border border-dashed py-14 px-6 text-center"
           style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-surface)' }}
         >
-          <Brain className="w-8 h-8" style={{ color: 'var(--text-muted)' }} />
-          <p className="mt-3 text-[14.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-            {statusFilter === 'superseded' ? '暂无被替代的历史记忆' : '记忆库还很清爽'}
+          <Brain className="w-7 h-7 opacity-50" style={{ color: 'var(--text-muted)' }} />
+          <p className="mt-3 text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+            {mode === 'superseded' ? '暂无已更新的历史记录' : '没有匹配的记忆'}
           </p>
-          <p className="mt-1 max-w-[360px] text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-            在对话中自然分享你的习惯和偏好，或在对话里说“记住：……”，Milo 会自动沉淀到这里。
+          <p className="mt-1 max-w-[340px] text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            {mode === 'superseded'
+              ? '当你的偏好或计划发生变化时，被替代的旧记录会保留在这里。'
+              : '平时和 Milo 自然聊天，系统会自动把有价值的信息沉淀到这里。'}
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
-          {memories.map((m) => {
+        <div
+          className="rounded-2xl border overflow-hidden divide-y"
+          style={{
+            background: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            boxShadow: 'var(--shadow-card)',
+          }}
+        >
+          {filtered.map((m) => {
             const isSuperseded = m.status === 'superseded';
             const isEditing = editingId === m.id;
+            const visibleKeywords = (m.keywords ?? []).slice(0, 4);
+
             return (
               <div
                 key={m.id}
-                className="group rounded-2xl border p-4 transition"
+                className="group px-5 py-3.5 transition"
                 style={{
-                  background: 'var(--bg-surface)',
                   borderColor: 'var(--border-subtle)',
-                  boxShadow: 'var(--shadow-card)',
                   opacity: isSuperseded ? 0.72 : 1,
                 }}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className="rounded-md px-2 py-0.5 text-[11px] font-semibold"
-                      style={{ background: 'var(--indigo-soft)', color: 'var(--indigo)' }}
-                    >
-                      {CATEGORY_LABELS[m.category]}
-                    </span>
-                    <span
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
-                      style={{
-                        background: m.trust_level === 'user_explicit' ? 'var(--emerald-soft)' : 'var(--amber-soft)',
-                        color: m.trust_level === 'user_explicit' ? 'var(--emerald)' : 'var(--amber)',
-                      }}
-                    >
-                      <ShieldCheck className="w-3 h-3" />
-                      {m.trust_level === 'user_explicit' ? '用户确认' : '对话推断'}
-                    </span>
-                    {m.ttl_kind === 'episodic' && (
-                      <span
-                        className="rounded-md px-2 py-0.5 text-[11px] font-medium"
-                        style={{ background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
-                        title="阶段性上下文记忆，随时间自动衰减淡出热召回"
-                      >
-                        近期上下文
-                      </span>
-                    )}
-                    {isSuperseded && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
-                        style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
-                      >
-                        <History className="w-3 h-3" />
-                        已被新事实替代
-                      </span>
-                    )}
-                  </div>
-
-                  {!isSuperseded && !isEditing && (
-                    <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingId(m.id);
-                          setEditingText(m.content);
-                        }}
-                        className="rounded-lg p-1.5 cursor-pointer"
-                        style={{ color: 'var(--text-secondary)' }}
-                        title="编辑记忆"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void onDelete(m.id)}
-                        className="rounded-lg p-1.5 cursor-pointer"
-                        style={{ color: 'var(--crimson)' }}
-                        title="删除记忆"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-
                 {isEditing ? (
-                  <div className="mt-2.5 space-y-2">
+                  <div className="space-y-2">
                     <textarea
                       rows={2}
                       value={editingText}
                       onChange={(e) => setEditingText(e.target.value)}
+                      autoFocus
                       className="w-full rounded-xl border px-3 py-2 text-[13.5px] outline-none"
                       style={{
                         background: 'var(--bg-canvas)',
@@ -263,46 +206,76 @@ export function MemoryLibrary({
                     </div>
                   </div>
                 ) : (
-                  <>
-                    <p
-                      className={`mt-2.5 text-[14px] leading-relaxed ${isSuperseded ? 'line-through' : ''}`}
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {m.content}
-                    </p>
-                    {m.keywords && m.keywords.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {m.keywords.map((kw) => (
-                          <span
-                            key={kw}
-                            className="rounded-md px-1.5 py-0.5 text-[11px]"
-                            style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
-                          >
-                            #{kw}
-                          </span>
-                        ))}
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`text-[14px] leading-relaxed ${isSuperseded ? 'line-through' : ''}`}
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {m.content}
+                      </p>
+
+                      {/* Quiet single metadata line */}
+                      <div
+                        className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          {CATEGORY_LABELS[m.category]}
+                        </span>
+                        <span>·</span>
+                        <span>{m.ttl_kind === 'episodic' ? '近期动态' : '长期记忆'}</span>
+                        <span>·</span>
+                        <span className="tabular-nums">{formatDateTimeShort(m.valid_from)}</span>
+                        {m.trust_level === 'user_explicit' && (
+                          <>
+                            <span>·</span>
+                            <span style={{ color: 'var(--emerald)' }}>已确认</span>
+                          </>
+                        )}
+                        {visibleKeywords.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="truncate">
+                              {visibleKeywords.map((kw) => `#${kw}`).join(' ')}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {!isSuperseded && (
+                      <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingId(m.id);
+                            setEditingText(m.content);
+                          }}
+                          className="rounded-lg p-1.5 cursor-pointer hover:opacity-80"
+                          style={{ color: 'var(--text-secondary)' }}
+                          title="编辑记忆"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onDelete(m.id)}
+                          className="rounded-lg p-1.5 cursor-pointer hover:opacity-80"
+                          style={{ color: 'var(--crimson)' }}
+                          title="删除记忆"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     )}
-                  </>
+                  </div>
                 )}
-
-                <div
-                  className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11.5px] tabular-nums"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  <span>
-                    生效于 {formatDateTimeShort(m.valid_from)}
-                    {m.valid_until ? ` → 失效于 ${formatDateTimeShort(m.valid_until)}` : ''}
-                  </span>
-                  <span>
-                    重要度 {Math.round(m.importance * 100)}% · 引用 {m.access_count} 次
-                  </span>
-                </div>
               </div>
             );
           })}
         </div>
       )}
-    </section>
+    </div>
   );
 }

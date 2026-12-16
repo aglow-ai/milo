@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Download, Plus, Wand2 } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router';
+import { Brain, Download, History, Plus, Sparkles, User } from 'lucide-react';
 import type {
   Memory,
   MemoryCategory,
@@ -13,51 +14,68 @@ import { api } from '../../lib/api.js';
 import { MemoryLibrary } from './MemoryLibrary.js';
 import { ProfilePanel } from './ProfilePanel.js';
 
+type MemoryTabId = 'profile' | 'list' | 'history';
+
+function resolveTab(raw?: string): MemoryTabId {
+  if (raw === 'list' || raw === 'history' || raw === 'profile') return raw;
+  return 'profile';
+}
+
 export function MemoryPage() {
+  const { tab } = useParams<{ tab?: string }>();
+  const navigate = useNavigate();
   const { pushToast } = useToast();
   const { health, refreshSignal, openQuickCreate } = useAppShell();
 
+  const activeTab = resolveTab(tab);
+
   const [sections, setSections] = useState<UserProfileSection[]>([]);
-  const [profileTokens, setProfileTokens] = useState({ used: 0, max: 1000 });
-  const [memories, setMemories] = useState<Memory[]>([]);
+  const [activeMemories, setActiveMemories] = useState<Memory[]>([]);
+  const [supersededMemories, setSupersededMemories] = useState<Memory[]>([]);
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'active' | 'superseded' | 'all'>('active');
   const [categoryFilter, setCategoryFilter] = useState<MemoryCategory | ''>('');
   const [consolidating, setConsolidating] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
-      const [prof, mems] = await Promise.all([
+      const [prof, activeRes, historyRes] = await Promise.all([
         api.getProfile(),
         api.listMemories({
-          status: statusFilter,
+          status: 'active',
+          category: categoryFilter || undefined,
+          q: query.trim() || undefined,
+        }),
+        api.listMemories({
+          status: 'superseded',
           category: categoryFilter || undefined,
           q: query.trim() || undefined,
         }),
       ]);
       setSections(prof.sections);
-      setProfileTokens({ used: prof.tokenEstimate, max: prof.maxTokens });
-      setMemories(mems.memories);
+      setActiveMemories(activeRes.memories);
+      setSupersededMemories(historyRes.memories);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '加载记忆失败', 'error');
     }
-  }, [statusFilter, categoryFilter, query, pushToast]);
+  }, [categoryFilter, query, pushToast]);
 
   useEffect(() => {
-    const t = setTimeout(() => void loadAll(), query ? 200 : 0);
+    const t = setTimeout(() => void loadAll(), query ? 180 : 0);
     return () => clearTimeout(t);
   }, [loadAll, refreshSignal, query]);
+
+  const profileCount = sections.reduce((sum, s) => sum + s.entries.length, 0);
 
   async function handleUpdateSection(section: ProfileSectionKey, entries: ProfileEntry[]) {
     await api.updateProfileSection(section, entries);
     void loadAll();
-    pushToast('已更新核心画像', 'success');
+    pushToast('已更新个人画像', 'success');
   }
 
   async function handleEditMemory(id: string, content: string) {
     await api.updateMemory(id, { content });
     void loadAll();
-    pushToast('记忆已更新并标记为用户确认', 'success');
+    pushToast('记忆已更新', 'success');
   }
 
   async function handleDeleteMemory(id: string) {
@@ -66,7 +84,7 @@ export function MemoryPage() {
     pushToast('已删除记忆', 'info');
   }
 
-  async function handleRunSleepConsolidation() {
+  async function handleRunConsolidation() {
     if (consolidating) return;
     setConsolidating(true);
     try {
@@ -75,34 +93,42 @@ export function MemoryPage() {
       const updated = results.reduce((s, r) => s + r.updated, 0);
       const superseded = results.reduce((s, r) => s + r.superseded, 0);
       if (added + updated + superseded > 0) {
-        pushToast(`Sleep-Time 整理完成：新增 ${added} · 更新 ${updated} · 演进替代 ${superseded}`, 'success');
+        pushToast(`整理完成：新增 ${added} · 更新 ${updated} · 替代 ${superseded}`, 'success');
       } else {
-        pushToast('所有历史对话均已整理完毕，暂无新变更', 'info');
+        pushToast('近期对话已全部整理完成，暂无新增内容', 'info');
       }
       void loadAll();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '后台整理失败', 'error');
+      pushToast(err instanceof Error ? err.message : '整理记忆失败', 'error');
     } finally {
       setConsolidating(false);
     }
   }
 
+  const tabs: Array<{ id: MemoryTabId; label: string; count: number; Icon: typeof User }> = [
+    { id: 'profile', label: '个人画像', count: profileCount, Icon: User },
+    { id: 'list', label: '记忆库', count: activeMemories.length, Icon: Brain },
+    { id: 'history', label: '历史变化', count: supersededMemories.length, Icon: History },
+  ];
+
   return (
     <div className="h-full overflow-y-auto px-5 py-6 sm:px-8">
-      <div className="mx-auto max-w-[1160px] space-y-6">
+      <div className="mx-auto max-w-[880px] space-y-6 pb-16">
+        {/* Clean Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-              记忆与个人画像
+              记忆与画像
             </h1>
             <p className="mt-1 text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
-              Milo 对你的所有认知均透明可控：L1 核心画像常驻对话上下文，L2 双时态记忆由 SAG-Mem 与 Sleep-Time 持续演化。
+              Milo 在日常对话中记住的关于你的一切，随时可查看、编辑或删除。
             </p>
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void handleRunSleepConsolidation()}
+              onClick={() => void handleRunConsolidation()}
               disabled={consolidating || !health?.hasConfiguredModel}
               className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition hover:opacity-85 disabled:opacity-45 cursor-pointer"
               style={{
@@ -111,22 +137,25 @@ export function MemoryPage() {
                 color: 'var(--text-primary)',
               }}
             >
-              <Wand2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-              {consolidating ? '整理中...' : '立即 Sleep-Time 整理'}
+              <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              {consolidating ? '整理中...' : '整理对话记忆'}
             </button>
+
             <a
               href="/api/memories/export.md"
               download="milo-memory-snapshot.md"
-              className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition hover:opacity-85 no-underline"
+              className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-medium transition hover:opacity-85 no-underline"
               style={{
                 background: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
+                color: 'var(--text-secondary)',
               }}
+              title="导出为 Markdown 文件"
             >
-              <Download className="w-4 h-4" />
-              导出 Markdown
+              <Download className="w-3.5 h-3.5" />
+              导出
             </a>
+
             <button
               type="button"
               onClick={() => openQuickCreate('memory')}
@@ -139,25 +168,77 @@ export function MemoryPage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <ProfilePanel
-            sections={sections}
-            tokenUsed={profileTokens.used}
-            tokenMax={profileTokens.max}
-            onUpdateSection={handleUpdateSection}
-          />
+        {/* Consistent 3-Tab Sub-Navigation */}
+        <div
+          className="grid grid-cols-3 gap-1.5 rounded-2xl border p-1.5"
+          style={{
+            background: 'var(--bg-sidebar)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          {tabs.map(({ id, label, count, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => navigate(`/memory/${id}`)}
+                className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-[13px] font-medium transition cursor-pointer"
+                style={{
+                  background: active ? 'var(--bg-surface)' : 'transparent',
+                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  boxShadow: active ? 'var(--shadow-card)' : 'none',
+                }}
+              >
+                <Icon
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                />
+                <span>{label}</span>
+                <span
+                  className="rounded-full px-1.5 py-0.5 text-[11px] tabular-nums"
+                  style={{
+                    background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    color: active ? 'var(--accent)' : 'var(--text-muted)',
+                  }}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Active View */}
+        {activeTab === 'profile' && (
+          <ProfilePanel sections={sections} onUpdateSection={handleUpdateSection} />
+        )}
+
+        {activeTab === 'list' && (
           <MemoryLibrary
-            memories={memories}
+            memories={activeMemories}
+            mode="active"
             query={query}
-            statusFilter={statusFilter}
             categoryFilter={categoryFilter}
             onQueryChange={setQuery}
-            onStatusChange={setStatusFilter}
             onCategoryChange={setCategoryFilter}
             onEdit={handleEditMemory}
             onDelete={handleDeleteMemory}
           />
-        </div>
+        )}
+
+        {activeTab === 'history' && (
+          <MemoryLibrary
+            memories={supersededMemories}
+            mode="superseded"
+            query={query}
+            categoryFilter={categoryFilter}
+            onQueryChange={setQuery}
+            onCategoryChange={setCategoryFilter}
+            onEdit={handleEditMemory}
+            onDelete={handleDeleteMemory}
+          />
+        )}
       </div>
     </div>
   );

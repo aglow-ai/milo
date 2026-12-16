@@ -26,6 +26,7 @@ export const router = createBrowserRouter([
       { path: 'schedule', element: <SchedulePage /> },
       { path: 'schedule/:subTab', element: <SchedulePage /> },
       { path: 'memory', element: <MemoryPage /> },
+      { path: 'memory/:tab', element: <MemoryPage /> },
       { path: 'settings', element: <SettingsPage /> },
       { path: 'settings/:section', element: <SettingsPage /> },
       { path: '*', element: <Navigate to="/chat" replace /> },
