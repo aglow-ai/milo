@@ -1,0 +1,484 @@
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
+import { AgentOrchestrator } from '@milo/agent';
+import { type MiloDb, createMiloDb } from '@milo/db';
+import { ModelRouter } from '@milo/llm';
+import { exportMemoryMarkdown } from '@milo/memory';
+import { SchedulerEngine } from '@milo/scheduler';
+import {
+  AppSettingsSchema,
+  CreateMemoryInputSchema,
+  CreateTriggerInputSchema,
+  ItemStatusSchema,
+  MemoryCategorySchema,
+  MiloError,
+  ProfileEntrySchema,
+  ProfileSectionKeySchema,
+  ProviderConfigSchema,
+  TriggerActionSchema,
+  UpsertItemInputSchema,
+  parseIsoToMs,
+} from '@milo/shared';
+import { EventHub } from './event-hub.js';
+
+export interface MiloServerContext {
+  app: Hono;
+  db: MiloDb;
+  router: ModelRouter;
+  scheduler: SchedulerEngine;
+  orchestrator: AgentOrchestrator;
+  eventHub: EventHub;
+  close(): void;
+}
+
+export function createMiloServer(options?: { dbPath?: string; serveWebDist?: boolean }): MiloServerContext {
+  const dbPath = options?.dbPath ?? resolve(process.cwd(), 'data/milo.db');
+  const db = createMiloDb(dbPath);
+  const getSettings = () => db.settings.getAppSettings();
+
+  const router = new ModelRouter(getSettings);
+  const scheduler = new SchedulerEngine(db, getSettings);
+  const orchestrator = new AgentOrchestrator(db, router, scheduler, getSettings);
+  const eventHub = new EventHub();
+
+  // Wire scheduler events to SSE global event hub
+  scheduler.on('reminder_fired', (trigger) => {
+    eventHub.broadcast({ type: 'reminder_fired', trigger });
+    eventHub.broadcast({ type: 'data_changed', scope: 'triggers' });
+  });
+
+  scheduler.on('reminder_catchup', (triggers) => {
+    eventHub.broadcast({ type: 'reminder_catchup', triggers });
+    eventHub.broadcast({ type: 'data_changed', scope: 'triggers' });
+  });
+
+  scheduler.on('sleep_tick', () => {
+    const idleMinutes = getSettings().contextBudget.sleepIdleMinutes;
+    void orchestrator.sleepConsolidator.consolidateIdleConversations(idleMinutes).then((results) => {
+      for (const r of results) {
+        if (r.added + r.updated + r.superseded > 0 || r.profileUpdated) {
+          eventHub.broadcast({
+            type: 'memory_consolidated',
+            conversationId: r.conversationId,
+            added: r.added,
+            updated: r.updated,
+            superseded: r.superseded,
+          });
+          eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+          if (r.profileUpdated) {
+            eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+          }
+        }
+      }
+    });
+  });
+
+  const app = new Hono();
+
+  app.use(
+    '/api/*',
+    cors({
+      origin: '*',
+      allowMethods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Authorization'],
+    }),
+  );
+
+  app.onError((err, c) => {
+    if (err instanceof MiloError) {
+      return c.json({ error: err.code, message: err.message, details: err.details }, err.statusCode as 400);
+    }
+    if (err instanceof z.ZodError) {
+      return c.json({ error: 'VALIDATION_ERROR', message: '请求参数校验失败', details: err.flatten() }, 400);
+    }
+    return c.json(
+      { error: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : '服务器内部错误' },
+      500,
+    );
+  });
+
+  // Health & Overview
+  app.get('/api/health', (c) => {
+    const settings = getSettings();
+    const activeProvider = settings.providers.find((p) => p.id === settings.primarySlot?.providerId);
+    return c.json({
+      ok: true,
+      serverTime: Date.now(),
+      timezone: settings.timezone,
+      hasConfiguredModel: router.hasConfiguredModel(),
+      primaryModel: settings.primarySlot
+        ? {
+            providerType: activeProvider?.type ?? 'openai',
+            providerName: activeProvider?.name ?? '',
+            model: settings.primarySlot.model,
+          }
+        : null,
+    });
+  });
+
+  // Global SSE stream (live reminders + background updates)
+  app.get('/api/events/stream', (c) => {
+    return streamSSE(c, async (stream) => {
+      await stream.writeSSE({
+        event: 'connected',
+        data: JSON.stringify({ type: 'connected', serverTime: Date.now() }),
+      });
+
+      const unsubscribe = eventHub.subscribe((ev) => {
+        void stream.writeSSE({
+          event: ev.type,
+          data: JSON.stringify(ev),
+        });
+      });
+
+      const ping = setInterval(() => {
+        void stream.writeSSE({ event: 'ping', data: String(Date.now()) });
+      }, 25_000);
+
+      await new Promise<void>((resolvePromise) => {
+        stream.onAbort(() => {
+          clearInterval(ping);
+          unsubscribe();
+          resolvePromise();
+        });
+      });
+    });
+  });
+
+  // ==================== Conversations ====================
+  app.get('/api/conversations', (c) => {
+    const conversations = db.conversations.list(100);
+    return c.json({ conversations });
+  });
+
+  app.post('/api/conversations', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = z.object({ title: z.string().max(120).optional() }).parse(body);
+    const conversation = db.conversations.create(parsed.title || '新对话');
+    return c.json({ conversation }, 201);
+  });
+
+  app.patch('/api/conversations/:id', async (c) => {
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const parsed = z.object({ title: z.string().min(1).max(120) }).parse(body);
+    const updated = db.conversations.updateTitle(id, parsed.title);
+    if (!updated) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
+    return c.json({ conversation: updated });
+  });
+
+  app.delete('/api/conversations/:id', (c) => {
+    const id = c.req.param('id');
+    const ok = db.conversations.delete(id);
+    if (!ok) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/conversations/:id/messages', (c) => {
+    const id = c.req.param('id');
+    const conv = db.conversations.getById(id);
+    if (!conv) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
+    const messages = db.conversations
+      .listMessages(id)
+      .filter((m) => m.role === 'user' || (m.role === 'assistant' && m.content.trim().length > 0));
+    return c.json({ conversation: conv, messages });
+  });
+
+  app.post('/api/conversations/:id/messages', async (c) => {
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const parsed = z.object({ content: z.string().min(1).max(100_000) }).parse(body);
+
+    const conv = db.conversations.getById(id);
+    if (!conv) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
+
+    return streamSSE(c, async (stream) => {
+      const abortController = new AbortController();
+      stream.onAbort(() => abortController.abort());
+
+      await orchestrator.runTurn(id, parsed.content, {
+        signal: abortController.signal,
+        onEvent: (ev) => {
+          void stream.writeSSE({
+            event: ev.type,
+            data: JSON.stringify(ev),
+          });
+        },
+        onDataChanged: (scope) => {
+          eventHub.broadcast({ type: 'data_changed', scope });
+        },
+      });
+    });
+  });
+
+  // ==================== Items (Events / Tasks / Notes) ====================
+  app.get('/api/items', (c) => {
+    const typesParam = c.req.query('types');
+    const statusParam = c.req.query('status');
+    const keyword = c.req.query('q');
+    const fromStr = c.req.query('from');
+    const toStr = c.req.query('to');
+    const tz = getSettings().timezone;
+
+    const items = db.items.query({
+      types: typesParam ? typesParam.split(',').filter(Boolean) : undefined,
+      status: statusParam
+        ? (statusParam === 'all' ? 'all' : (statusParam.split(',') as Array<z.infer<typeof ItemStatusSchema>>))
+        : undefined,
+      keyword: keyword || undefined,
+      fromTime: fromStr ? (parseIsoToMs(fromStr, tz) ?? undefined) : undefined,
+      toTime: toStr ? (parseIsoToMs(toStr, tz) ?? undefined) : undefined,
+      limit: 200,
+    });
+    return c.json({ items });
+  });
+
+  app.post('/api/items', async (c) => {
+    const body = await c.req.json();
+    const parsed = UpsertItemInputSchema.parse(body);
+    const { item, created } = db.items.upsert(parsed);
+    eventHub.broadcast({ type: 'data_changed', scope: 'items' });
+    return c.json({ item, created }, created ? 201 : 200);
+  });
+
+  app.patch('/api/items/:id', async (c) => {
+    const id = c.req.param('id');
+    const existing = db.items.getById(id);
+    if (!existing) return c.json({ error: 'NOT_FOUND', message: '条目不存在' }, 404);
+
+    const body = await c.req.json();
+    const parsed = UpsertItemInputSchema.partial().parse(body);
+    const { item } = db.items.upsert({
+      id,
+      type: parsed.type ?? existing.type,
+      title: parsed.title ?? existing.title,
+      content: parsed.content,
+      status: parsed.status,
+      start_at: parsed.start_at,
+      end_at: parsed.end_at,
+      due_at: parsed.due_at,
+      priority: parsed.priority,
+      tags: parsed.tags,
+      props: parsed.props,
+    });
+    eventHub.broadcast({ type: 'data_changed', scope: 'items' });
+    return c.json({ item });
+  });
+
+  app.delete('/api/items/:id', (c) => {
+    const id = c.req.param('id');
+    const hard = c.req.query('hard') === 'true';
+    const ok = db.items.delete(id, hard);
+    if (!ok) return c.json({ error: 'NOT_FOUND', message: '条目不存在' }, 404);
+    eventHub.broadcast({ type: 'data_changed', scope: 'items' });
+    return c.json({ ok: true });
+  });
+
+  // ==================== Triggers / Reminders ====================
+  app.get('/api/triggers', (c) => {
+    const statusParam = c.req.query('status');
+    const triggers = db.triggers.list({
+      status: statusParam ? (statusParam === 'all' ? 'all' : (statusParam.split(',') as never)) : undefined,
+      limit: 200,
+    });
+    return c.json({ triggers });
+  });
+
+  app.post('/api/triggers', async (c) => {
+    const body = await c.req.json();
+    const parsed = CreateTriggerInputSchema.parse(body);
+    const trigger = db.triggers.create(parsed);
+    eventHub.broadcast({ type: 'data_changed', scope: 'triggers' });
+    return c.json({ trigger }, 201);
+  });
+
+  app.post('/api/triggers/:id/action', async (c) => {
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const parsed = TriggerActionSchema.parse(body);
+    const trigger = scheduler.applyAction(id, parsed);
+    if (!trigger) return c.json({ error: 'NOT_FOUND', message: '提醒不存在' }, 404);
+    eventHub.broadcast({ type: 'data_changed', scope: 'triggers' });
+    return c.json({ trigger });
+  });
+
+  app.delete('/api/triggers/:id', (c) => {
+    const id = c.req.param('id');
+    const ok = db.triggers.delete(id);
+    if (!ok) return c.json({ error: 'NOT_FOUND', message: '提醒不存在' }, 404);
+    eventHub.broadcast({ type: 'data_changed', scope: 'triggers' });
+    return c.json({ ok: true });
+  });
+
+  // ==================== Profile & Memories ====================
+  app.get('/api/profile', (c) => {
+    const maxTokens = getSettings().contextBudget.maxProfileTokens;
+    const sections = orchestrator.profileManager.getAll();
+    const { markdown, tokenEstimate } = orchestrator.profileManager.renderForPrompt(maxTokens);
+    return c.json({ sections, markdown, tokenEstimate, maxTokens });
+  });
+
+  app.patch('/api/profile/:section', async (c) => {
+    const section = ProfileSectionKeySchema.parse(c.req.param('section'));
+    const body = await c.req.json();
+    const parsed = z.object({ entries: z.array(ProfileEntrySchema) }).parse(body);
+    const updated = orchestrator.profileManager.replaceSection(section, parsed.entries, 'user_explicit');
+    eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+    return c.json({ section: updated });
+  });
+
+  app.delete('/api/profile/:section', (c) => {
+    const section = ProfileSectionKeySchema.parse(c.req.param('section'));
+    db.profile.deleteSection(section);
+    eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/memories', (c) => {
+    const status = (c.req.query('status') as 'active' | 'superseded' | 'all' | undefined) ?? 'active';
+    const categoryParam = c.req.query('category');
+    const category = categoryParam ? MemoryCategorySchema.parse(categoryParam) : undefined;
+    const query = c.req.query('q');
+    const memories = db.memories.list({ status, category, query: query || undefined, limit: 200 });
+    return c.json({ memories });
+  });
+
+  app.post('/api/memories', async (c) => {
+    const body = await c.req.json();
+    const parsed = CreateMemoryInputSchema.parse(body);
+    const memory = db.memories.create({
+      ...parsed,
+      provenance: parsed.provenance ?? 'user_manual',
+      trust_level: parsed.trust_level ?? 'user_explicit',
+    });
+    eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+    return c.json({ memory }, 201);
+  });
+
+  app.patch('/api/memories/:id', async (c) => {
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const parsed = z
+      .object({
+        category: MemoryCategorySchema.optional(),
+        content: z.string().min(1).max(1000).optional(),
+        importance: z.number().min(0).max(1).optional(),
+      })
+      .parse(body);
+    const memory = db.memories.update(id, { ...parsed, trust_level: 'user_explicit' });
+    if (!memory) return c.json({ error: 'NOT_FOUND', message: '记忆不存在' }, 404);
+    eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+    return c.json({ memory });
+  });
+
+  app.delete('/api/memories/:id', (c) => {
+    const id = c.req.param('id');
+    const ok = db.memories.softDelete(id);
+    if (!ok) return c.json({ error: 'NOT_FOUND', message: '记忆不存在' }, 404);
+    eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/memories/consolidate', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = z.object({ conversationId: z.string().optional() }).parse(body);
+
+    if (parsed.conversationId) {
+      const result = await orchestrator.sleepConsolidator.consolidateConversation(parsed.conversationId);
+      eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+      if (result.profileUpdated) eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+      return c.json({ results: [result] });
+    }
+
+    const results = await orchestrator.sleepConsolidator.consolidateIdleConversations(0);
+    eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+    eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+    return c.json({ results });
+  });
+
+  app.get('/api/memories/export.md', (c) => {
+    const md = exportMemoryMarkdown(db, getSettings().timezone);
+    c.header('Content-Type', 'text/markdown; charset=utf-8');
+    c.header('Content-Disposition', 'attachment; filename="milo-memory-snapshot.md"');
+    return c.body(md);
+  });
+
+  // ==================== Settings ====================
+  app.get('/api/settings', (c) => {
+    return c.json({
+      settings: getSettings(),
+      hasConfiguredModel: router.hasConfiguredModel(),
+    });
+  });
+
+  app.patch('/api/settings', async (c) => {
+    const body = await c.req.json();
+    const parsed = AppSettingsSchema.partial().parse(body);
+    const updated = db.settings.updateAppSettings(parsed);
+    return c.json({
+      settings: updated,
+      hasConfiguredModel: router.hasConfiguredModel(),
+    });
+  });
+
+  app.post('/api/settings/test-llm', async (c) => {
+    const body = await c.req.json();
+    const parsed = z
+      .object({
+        provider: ProviderConfigSchema,
+        model: z.string().optional(),
+      })
+      .parse(body);
+    const result = await router.testProvider(parsed.provider, parsed.model);
+    return c.json(result);
+  });
+
+  app.post('/api/settings/test-notify', async (c) => {
+    const res = await scheduler.sendTestNotification();
+    const sampleTrigger = {
+      id: `test_${Date.now()}`,
+      item_id: null,
+      kind: 'reminder' as const,
+      title: '这是一条 Milo 测试提醒，通知通道运行正常！',
+      trigger_at: Date.now(),
+      rrule: null,
+      status: 'triggered' as const,
+      snoozed_until: null,
+      channels: ['in_app', 'browser', 'macos'] as Array<'in_app' | 'browser' | 'macos'>,
+      payload: { isTest: true },
+      last_fired_at: Date.now(),
+      created_at: Date.now(),
+    };
+    eventHub.broadcast({ type: 'reminder_fired', trigger: sampleTrigger });
+    return c.json(res);
+  });
+
+  // Optional static Web UI serving for single-process production mode
+  if (options?.serveWebDist !== false) {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webDist = resolve(here, '../../web/dist');
+    if (existsSync(webDist)) {
+      app.use('/*', serveStatic({ root: webDist }));
+      app.get('*', serveStatic({ root: webDist, path: 'index.html' }));
+    }
+  }
+
+  return {
+    app,
+    db,
+    router,
+    scheduler,
+    orchestrator,
+    eventHub,
+    close: () => {
+      scheduler.stop();
+      db.close();
+    },
+  };
+}
