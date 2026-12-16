@@ -22,6 +22,12 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
   const skipNextLoadRef = useRef(false);
   const activeConvIdRef = useRef<string | null>(conversationId ?? null);
 
+  // Keep latest callbacks in refs so effects keyed by activeConvId never re-fire on render
+  const onGlanceRefreshRef = useRef(onGlanceRefresh);
+  onGlanceRefreshRef.current = onGlanceRefresh;
+  const pushToastRef = useRef(pushToast);
+  pushToastRef.current = pushToast;
+
   const activeConvId = conversationId ?? null;
   activeConvIdRef.current = activeConvId;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
@@ -37,53 +43,54 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
     try {
       const { conversations: list } = await api.listConversations();
       setConversations(list);
-      if (activeConvId && !list.some((c) => c.id === activeConvId)) {
+      const currentId = activeConvIdRef.current;
+      if (currentId && !list.some((c) => c.id === currentId)) {
         selectConversation(list[0]?.id ?? null, true);
-      } else if (!activeConvId && list.length > 0) {
+      } else if (!currentId && list.length > 0) {
         selectConversation(list[0].id, true);
       }
     } catch {
       // handled silently on startup
     }
-  }, [activeConvId, selectConversation]);
+  }, [selectConversation]);
 
-  const handleStreamEvent = useCallback(
-    (convId: string, ev: ChatStreamEvent) => {
-      if (activeConvIdRef.current !== convId) return;
-      if (ev.type === 'status') {
-        setStatusLabel(ev.message);
-      } else if (ev.type === 'token') {
-        setStatusLabel('');
-        setStreamText((prev) => prev + ev.text);
-      } else if (ev.type === 'tool_action') {
-        setStreamCards((prev) =>
-          prev.some((c) => c.id === ev.card.id) ? prev : [...prev, ev.card],
-        );
-        onGlanceRefresh();
-      } else if (ev.type === 'conversation_updated') {
-        setConversations((prev) =>
-          prev.map((c) => (c.id === ev.conversation.id ? ev.conversation : c)),
-        );
-      } else if (ev.type === 'done') {
-        setMessages((prev) =>
-          prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
-        );
-        setStreamText('');
-        setStreamCards([]);
-        setStatusLabel('');
-        setStreaming(false);
-        void loadConversations();
-        onGlanceRefresh();
-      } else if (ev.type === 'error') {
-        if (ev.code !== 'ABORTED') {
-          pushToast(ev.message, 'error');
-        }
-        setStatusLabel('');
-        setStreaming(false);
+  const loadConversationsRef = useRef(loadConversations);
+  loadConversationsRef.current = loadConversations;
+
+  const handleStreamEvent = useCallback((convId: string, ev: ChatStreamEvent) => {
+    if (activeConvIdRef.current !== convId) return;
+    if (ev.type === 'status') {
+      setStatusLabel(ev.message);
+    } else if (ev.type === 'token') {
+      setStatusLabel('');
+      setStreamText((prev) => prev + ev.text);
+    } else if (ev.type === 'tool_action') {
+      setStreamCards((prev) =>
+        prev.some((c) => c.id === ev.card.id) ? prev : [...prev, ev.card],
+      );
+      onGlanceRefreshRef.current();
+    } else if (ev.type === 'conversation_updated') {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === ev.conversation.id ? ev.conversation : c)),
+      );
+    } else if (ev.type === 'done') {
+      setMessages((prev) =>
+        prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
+      );
+      setStreamText('');
+      setStreamCards([]);
+      setStatusLabel('');
+      setStreaming(false);
+      void loadConversationsRef.current();
+      onGlanceRefreshRef.current();
+    } else if (ev.type === 'error') {
+      if (ev.code !== 'ABORTED') {
+        pushToastRef.current(ev.message, 'error');
       }
-    },
-    [loadConversations, onGlanceRefresh, pushToast],
-  );
+      setStatusLabel('');
+      setStreaming(false);
+    }
+  }, []);
 
   const attachToRunningStream = useCallback(
     async (convId: string) => {
@@ -205,9 +212,9 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
         const next = conversations.find((c) => c.id !== id);
         selectConversation(next?.id ?? null, true);
       }
-      pushToast('已删除会话', 'info');
+      pushToastRef.current('已删除会话', 'info');
     },
-    [activeConvId, conversations, selectConversation, pushToast],
+    [activeConvId, conversations, selectConversation],
   );
 
   const sendMessage = useCallback(
@@ -252,7 +259,7 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
         );
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
-          pushToast(err instanceof Error ? err.message : '发送失败', 'error');
+          pushToastRef.current(err instanceof Error ? err.message : '发送失败', 'error');
         }
       } finally {
         if (viewAbortRef.current === controller) {
@@ -264,7 +271,7 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
         }
       }
     },
-    [activeConvId, streaming, selectConversation, handleStreamEvent, pushToast],
+    [activeConvId, streaming, selectConversation, handleStreamEvent],
   );
 
   const stopStreaming = useCallback(() => {
@@ -284,39 +291,36 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
       const { results } = await api.consolidateMemories(activeConvId);
       const r = results[0];
       if (r && r.added + r.updated + r.superseded > 0) {
-        pushToast(
+        pushToastRef.current(
           `记忆整理完成：新增 ${r.added} 条，更新 ${r.updated} 条，演进替代 ${r.superseded} 条`,
           'success',
         );
       } else {
-        pushToast('本会话暂无新的长期记忆需要沉淀', 'info');
+        pushToastRef.current('本会话暂无新的长期记忆需要沉淀', 'info');
       }
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '记忆整理失败', 'error');
+      pushToastRef.current(err instanceof Error ? err.message : '记忆整理失败', 'error');
     } finally {
       setConsolidating(false);
     }
-  }, [activeConvId, consolidating, pushToast]);
+  }, [activeConvId, consolidating]);
 
-  const undoActionCard = useCallback(
-    async (card: ToolActionCard) => {
-      if (!card.entityId) return;
-      try {
-        if (card.entityKind === 'event' || card.entityKind === 'task' || card.entityKind === 'note') {
-          await api.deleteItem(card.entityId);
-        } else if (card.entityKind === 'trigger') {
-          await api.actOnTrigger(card.entityId, { action: 'cancel' });
-        } else if (card.entityKind === 'memory') {
-          await api.deleteMemory(card.entityId);
-        }
-        pushToast(`已撤销：${card.title}`, 'info');
-        onGlanceRefresh();
-      } catch (err) {
-        pushToast(err instanceof Error ? err.message : '撤销失败', 'error');
+  const undoActionCard = useCallback(async (card: ToolActionCard) => {
+    if (!card.entityId) return;
+    try {
+      if (card.entityKind === 'event' || card.entityKind === 'task' || card.entityKind === 'note') {
+        await api.deleteItem(card.entityId);
+      } else if (card.entityKind === 'trigger') {
+        await api.actOnTrigger(card.entityId, { action: 'cancel' });
+      } else if (card.entityKind === 'memory') {
+        await api.deleteMemory(card.entityId);
       }
-    },
-    [onGlanceRefresh, pushToast],
-  );
+      pushToastRef.current(`已撤销：${card.title}`, 'info');
+      onGlanceRefreshRef.current();
+    } catch (err) {
+      pushToastRef.current(err instanceof Error ? err.message : '撤销失败', 'error');
+    }
+  }, []);
 
   return {
     conversations,

@@ -47,7 +47,7 @@ export function ChatPage() {
     void loadGlanceData();
   }, [loadGlanceData, refreshSignal]);
 
-  const chat = useChatSession(refreshSignal, () => void loadGlanceData());
+  const chat = useChatSession(refreshSignal, loadGlanceData);
 
   async function handleToggleTask(task: Item) {
     const nextStatus = task.status === 'done' ? 'active' : 'done';
