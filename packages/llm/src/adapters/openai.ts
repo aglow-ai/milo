@@ -87,12 +87,21 @@ export class OpenAIAdapter implements LLMProvider {
       // Minimal modern OpenAI payload:
       // - Never force temperature (rejected by o-series / GPT-5+ / GPT-6+ reasoning models)
       // - Use max_completion_tokens (max_tokens is deprecated); fall back only if a legacy proxy rejects it
-      const payload: ChatCompletionCreateParamsStreaming = {
+      // - GPT-6+ models require reasoning_effort: 'none' when using function tools in /v1/chat/completions
+      type OpenAIStreamPayload = Omit<ChatCompletionCreateParamsStreaming, 'reasoning_effort'> & {
+        reasoning_effort?: string;
+      };
+      const payload: OpenAIStreamPayload = {
         model: request.model,
         messages,
         stream: true,
       };
-      if (tools) payload.tools = tools;
+      if (tools) {
+        payload.tools = tools;
+        if (/^gpt-6/i.test(request.model)) {
+          payload.reasoning_effort = 'none';
+        }
+      }
       if (request.maxTokens !== undefined) {
         payload.max_completion_tokens = request.maxTokens;
       }
@@ -105,24 +114,36 @@ export class OpenAIAdapter implements LLMProvider {
 
       let stream;
       try {
-        stream = await this.client.chat.completions.create(payload, { signal: request.signal });
+        stream = await this.client.chat.completions.create(
+          payload as unknown as ChatCompletionCreateParamsStreaming,
+          { signal: request.signal },
+        );
       } catch (firstErr) {
         const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
         if (
+          msg.includes('reasoning_effort') ||
           msg.includes('max_completion_tokens') ||
           msg.includes('temperature') ||
           msg.includes('response_format')
         ) {
-          const fallback: ChatCompletionCreateParamsStreaming = {
+          const fallback: OpenAIStreamPayload = {
             model: request.model,
             messages,
             stream: true,
           };
-          if (tools) fallback.tools = tools;
+          if (tools) {
+            fallback.tools = tools;
+            if (msg.includes('reasoning_effort')) {
+              fallback.reasoning_effort = 'none';
+            }
+          }
           if (request.maxTokens !== undefined && msg.includes('max_completion_tokens')) {
             fallback.max_tokens = request.maxTokens;
           }
-          stream = await this.client.chat.completions.create(fallback, { signal: request.signal });
+          stream = await this.client.chat.completions.create(
+            fallback as unknown as ChatCompletionCreateParamsStreaming,
+            { signal: request.signal },
+          );
         } else {
           throw firstErr;
         }

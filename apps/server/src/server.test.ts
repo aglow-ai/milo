@@ -72,5 +72,22 @@ describe('@milo/server API integration', () => {
     const md = await exportRes.text();
     expect(md).toContain('控糖、不喝奶茶');
     expect(md).toContain('7:30 起床跑步');
+
+    // 5. SSE conversation streaming must flush token and done events
+    const convRes = await ctx.app.request('/api/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '测试流式' }),
+    });
+    const { conversation } = (await convRes.json()) as { conversation: { id: string } };
+    const sseRes = await ctx.app.request(`/api/conversations/${conversation.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '你好' }),
+    });
+    expect(sseRes.status).toBe(200);
+    const sseBody = await sseRes.text();
+    expect(sseBody).toContain('event: token');
+    expect(sseBody).toContain('event: done');
   });
 });

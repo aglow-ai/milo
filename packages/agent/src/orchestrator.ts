@@ -219,13 +219,14 @@ export class AgentOrchestrator {
 
       options.onEvent({ type: 'done', message: savedAssistant });
 
-      // Generate concise conversation title asynchronously on first turn
+      // Generate concise conversation title on first turn before stream closes
       if (conv.title === '新对话') {
-        void this.generateConversationTitle(conversationId, rawUserText, options.onEvent);
+        await this.generateConversationTitle(conversationId, rawUserText, options.onEvent);
       }
 
       return savedAssistant;
     } catch (err) {
+      console.error('[Milo Agent Error]', err);
       const code = err instanceof LLMError ? err.code : 'AGENT_ERROR';
       const message = err instanceof Error ? err.message : String(err);
       options.onEvent({ type: 'error', code, message });

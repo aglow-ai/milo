@@ -198,23 +198,50 @@ export function createMiloServer(options?: { dbPath?: string; serveWebDist?: boo
     const conv = db.conversations.getById(id);
     if (!conv) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
 
-    return streamSSE(c, async (stream) => {
-      const abortController = new AbortController();
-      stream.onAbort(() => abortController.abort());
+    return streamSSE(
+      c,
+      async (stream) => {
+        const abortController = new AbortController();
+        stream.onAbort(() => abortController.abort());
 
-      await orchestrator.runTurn(id, parsed.content, {
-        signal: abortController.signal,
-        onEvent: (ev) => {
-          void stream.writeSSE({
-            event: ev.type,
-            data: JSON.stringify(ev),
+        let writeChain = Promise.resolve();
+        const enqueueEvent = (ev: { type: string }) => {
+          writeChain = writeChain
+            .then(async () => {
+              if (!stream.closed && !stream.aborted) {
+                await stream.writeSSE({
+                  event: ev.type,
+                  data: JSON.stringify(ev),
+                });
+              }
+            })
+            .catch(() => {});
+        };
+
+        await orchestrator.runTurn(id, parsed.content, {
+          signal: abortController.signal,
+          onEvent: enqueueEvent,
+          onDataChanged: (scope) => {
+            eventHub.broadcast({ type: 'data_changed', scope });
+          },
+        });
+
+        await writeChain;
+      },
+      async (err, stream) => {
+        console.error('[Milo SSE Stream Error]', err);
+        if (!stream.closed && !stream.aborted) {
+          await stream.writeSSE({
+            event: 'error',
+            data: JSON.stringify({
+              type: 'error',
+              code: 'SSE_ERROR',
+              message: err instanceof Error ? err.message : String(err),
+            }),
           });
-        },
-        onDataChanged: (scope) => {
-          eventHub.broadcast({ type: 'data_changed', scope });
-        },
-      });
-    });
+        }
+      },
+    );
   });
 
   // ==================== Items (Events / Tasks / Notes) ====================
