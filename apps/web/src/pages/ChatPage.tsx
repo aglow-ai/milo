@@ -471,7 +471,7 @@ export function ChatPage({
             <button
               type="button"
               onClick={() => setShowRightPanel((v) => !v)}
-              className="hidden xl:flex rounded-lg p-1.5 transition hover:opacity-80 cursor-pointer"
+              className="flex rounded-lg p-1.5 transition hover:opacity-80 cursor-pointer"
               style={{ color: 'var(--text-secondary)' }}
               title="切换今日一览"
             >
@@ -709,7 +709,7 @@ export function ChatPage({
       {/* Right Contextual Today Glance Panel */}
       {showRightPanel && (
         <aside
-          className="hidden xl:flex w-[300px] shrink-0 flex-col border-l overflow-y-auto p-4 space-y-5"
+          className="hidden md:flex w-[280px] xl:w-[300px] shrink-0 flex-col border-l overflow-y-auto p-4 space-y-5"
           style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center justify-between">

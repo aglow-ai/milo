@@ -184,7 +184,7 @@ function MiloShell() {
                   key={id}
                   type="button"
                   onClick={() => setTab(id)}
-                  className="flex w-full items-center justify-center lg:justify-between rounded-xl px-2.5 py-2.5 text-[13.5px] font-medium transition cursor-pointer"
+                  className="relative flex w-full items-center justify-center lg:justify-between rounded-xl px-2.5 py-2.5 text-[13.5px] font-medium transition cursor-pointer"
                   style={{
                     background: active ? 'var(--bg-surface)' : 'transparent',
                     color: active ? 'var(--accent)' : 'var(--text-secondary)',
@@ -197,15 +197,21 @@ function MiloShell() {
                     <span className="hidden lg:inline">{label}</span>
                   </span>
                   {badge !== undefined && badge > 0 && (
-                    <span
-                      className="hidden lg:inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums"
-                      style={{
-                        background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                        color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      {badge}
-                    </span>
+                    <>
+                      <span
+                        className="lg:hidden absolute top-1.5 right-1.5 h-2 w-2 rounded-full"
+                        style={{ background: 'var(--accent)' }}
+                      />
+                      <span
+                        className="hidden lg:inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums"
+                        style={{
+                          background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                          color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {badge}
+                      </span>
+                    </>
                   )}
                 </button>
               );

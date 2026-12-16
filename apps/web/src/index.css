@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: light;
   --bg-canvas: #F7F6F2;
   --bg-sidebar: #F1EFEA;
   --bg-surface: #FFFFFF;
@@ -11,7 +12,7 @@
 
   --text-primary: #1C1917;
   --text-secondary: #57534E;
-  --text-muted: #8A8379;
+  --text-muted: #78716C;
 
   --accent: #C85A28;
   --accent-hover: #B14B1D;
@@ -32,17 +33,18 @@
 }
 
 .dark {
+  color-scheme: dark;
   --bg-canvas: #121110;
   --bg-sidebar: #171614;
   --bg-surface: #1D1B19;
   --bg-surface-hover: #24211E;
   --bg-subtle: #2A2723;
   --border-subtle: #2D2A25;
-  --border-strong: #3E3933;
+  --border-strong: #413C35;
 
-  --text-primary: #F3EFE8;
-  --text-secondary: #A9A299;
-  --text-muted: #78716A;
+  --text-primary: #F5F2EC;
+  --text-secondary: #BEB7AE;
+  --text-muted: #989086;
 
   --accent: #E2723E;
   --accent-hover: #EE8350;

@@ -90,7 +90,7 @@ export class ProfileRepo {
   renderMarkdown(maxTokens = 1000): { markdown: string; tokenEstimate: number } {
     const sections = this.getAllSections();
     if (sections.length === 0) {
-      return { markdown: '（暂无核心画像，将随日常对话逐步了解用户）', tokenEstimate: 20 };
+      return { markdown: '（暂无核心画像，将随日常对话逐步了解用户）', tokenEstimate: 0 };
     }
 
     const order: ProfileSectionKey[] = [

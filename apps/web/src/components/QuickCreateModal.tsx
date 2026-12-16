@@ -58,6 +58,15 @@ export function QuickCreateModal({
     }
   }, [open, initialKind]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   async function handleSubmit(e: React.FormEvent) {
@@ -128,6 +137,9 @@ export function QuickCreateModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="quick-create-title"
         className="animate-fade-up w-full max-w-[520px] rounded-2xl border p-5"
         style={{
           background: 'var(--bg-surface)',
@@ -137,7 +149,7 @@ export function QuickCreateModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-[16px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <h2 id="quick-create-title" className="text-[16px] font-semibold" style={{ color: 'var(--text-primary)' }}>
             快速记录
           </h2>
           <button

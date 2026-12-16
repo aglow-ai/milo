@@ -417,7 +417,7 @@ export function SettingsPage({ onSettingsUpdated }: SettingsPageProps) {
                     </option>
                   ))}
                 </select>
-                {settings.liteSlot && (
+                {settings.liteSlot ? (
                   <input
                     type="text"
                     value={settings.liteSlot.model}
@@ -431,6 +431,13 @@ export function SettingsPage({ onSettingsUpdated }: SettingsPageProps) {
                     className="w-full rounded-lg border px-2.5 py-1.5 text-[12.5px] font-mono outline-none"
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                   />
+                ) : (
+                  <div
+                    className="w-full rounded-lg border border-dashed px-2.5 py-1.5 text-[12px] font-mono"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                  >
+                    当前复用主对话：{settings.primarySlot?.model || '未配置'}
+                  </div>
                 )}
               </div>
             </div>
@@ -474,33 +481,41 @@ export function SettingsPage({ onSettingsUpdated }: SettingsPageProps) {
                 { key: 'inApp' as const, label: '应用内实时浮窗', desc: '支持一键确认与 Snooze' },
                 { key: 'browser' as const, label: '浏览器系统通知', desc: `当前权限：${browserPerm}` },
                 { key: 'macos' as const, label: 'macOS 原生通知', desc: '关闭网页也能准时送达' },
-              ].map((item) => (
-                <label
-                  key={item.key}
-                  className="flex items-start justify-between gap-2 rounded-xl border p-3.5 cursor-pointer"
-                  style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-canvas)' }}
-                >
-                  <div>
-                    <p className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {item.label}
-                    </p>
-                    <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                      {item.desc}
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.notifications[item.key]}
-                    onChange={(e) =>
+              ].map((item) => {
+                const checked = settings.notifications[item.key];
+                return (
+                  <div
+                    key={item.key}
+                    onClick={() =>
                       setSettings({
                         ...settings,
-                        notifications: { ...settings.notifications, [item.key]: e.target.checked },
+                        notifications: { ...settings.notifications, [item.key]: !checked },
                       })
                     }
-                    className="mt-1 h-4 w-4 accent-[#C85A28]"
-                  />
-                </label>
-              ))}
+                    className="flex items-start justify-between gap-2 rounded-xl border p-3.5 cursor-pointer transition"
+                    style={{ borderColor: checked ? 'var(--accent)' : 'var(--border-subtle)', background: 'var(--bg-canvas)' }}
+                  >
+                    <div>
+                      <p className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {item.label}
+                      </p>
+                      <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                        {item.desc}
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={checked}
+                      onChange={(next) =>
+                        setSettings({
+                          ...settings,
+                          notifications: { ...settings.notifications, [item.key]: next },
+                        })
+                      }
+                      label={item.label}
+                    />
+                  </div>
+                );
+              })}
             </div>
 
             {browserPerm !== 'granted' && (
@@ -539,20 +554,19 @@ export function SettingsPage({ onSettingsUpdated }: SettingsPageProps) {
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex items-center justify-between mb-1.5">
                   <label className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                     免打扰时段（DND）
                   </label>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={settings.notifications.dndEnabled}
-                    onChange={(e) =>
+                    onChange={(next) =>
                       setSettings({
                         ...settings,
-                        notifications: { ...settings.notifications, dndEnabled: e.target.checked },
+                        notifications: { ...settings.notifications, dndEnabled: next },
                       })
                     }
-                    className="accent-[#C85A28]"
+                    label="开启免打扰时段"
                   />
                 </div>
                 <div className="flex items-center gap-2">
@@ -692,5 +706,39 @@ export function SettingsPage({ onSettingsUpdated }: SettingsPageProps) {
         </section>
       </div>
     </div>
+  );
+}
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        onChange(!checked);
+      }}
+      className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer"
+      style={{
+        background: checked ? 'var(--accent)' : 'var(--border-strong)',
+      }}
+    >
+      <span
+        className="inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform"
+        style={{
+          transform: checked ? 'translateX(18px)' : 'translateX(3px)',
+        }}
+      />
+    </button>
   );
 }
