@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { AgentOrchestrator } from '@milo/agent';
 import { type MiloDb, createMiloDb } from '@milo/db';
 import { ModelRouter } from '@milo/llm';
+import { McpHostManager, parseMcpConfigJson } from '@milo/mcp';
 import { exportMemoryMarkdown } from '@milo/memory';
 import { SchedulerEngine } from '@milo/scheduler';
 import {
@@ -16,6 +17,7 @@ import {
   CreateMemoryInputSchema,
   CreateTriggerInputSchema,
   ItemStatusSchema,
+  McpServerConfigSchema,
   MemoryCategorySchema,
   MiloError,
   ProfileEntrySchema,
@@ -23,6 +25,7 @@ import {
   ProviderConfigSchema,
   TriggerActionSchema,
   UpsertItemInputSchema,
+  WebToolsSettingsSchema,
   parseIsoToMs,
 } from '@milo/shared';
 import { EventHub } from './event-hub.js';
@@ -32,20 +35,33 @@ export interface MiloServerContext {
   db: MiloDb;
   router: ModelRouter;
   scheduler: SchedulerEngine;
+  mcpManager: McpHostManager;
   orchestrator: AgentOrchestrator;
   eventHub: EventHub;
   close(): void;
 }
 
-export function createMiloServer(options?: { dbPath?: string; serveWebDist?: boolean }): MiloServerContext {
+export function createMiloServer(options?: {
+  dbPath?: string;
+  serveWebDist?: boolean;
+  syncMcpOnStart?: boolean;
+}): MiloServerContext {
   const dbPath = options?.dbPath ?? resolve(process.cwd(), 'data/milo.db');
   const db = createMiloDb(dbPath);
   const getSettings = () => db.settings.getAppSettings();
 
   const router = new ModelRouter(getSettings);
   const scheduler = new SchedulerEngine(db, getSettings);
-  const orchestrator = new AgentOrchestrator(db, router, scheduler, getSettings);
+  const mcpManager = new McpHostManager();
+  const orchestrator = new AgentOrchestrator(db, router, scheduler, getSettings, { mcpManager });
   const eventHub = new EventHub();
+
+  if (options?.syncMcpOnStart !== false) {
+    const initialServers = getSettings().tools.mcpServers;
+    if (initialServers.length > 0) {
+      void mcpManager.syncServers(initialServers);
+    }
+  }
 
   // Wire scheduler events to SSE global event hub
   scheduler.on('reminder_fired', (trigger) => {
@@ -448,10 +464,160 @@ export function createMiloServer(options?: { dbPath?: string; serveWebDist?: boo
     const body = await c.req.json();
     const parsed = AppSettingsSchema.partial().parse(body);
     const updated = db.settings.updateAppSettings(parsed);
+    if (parsed.tools?.mcpServers) {
+      void mcpManager.syncServers(updated.tools.mcpServers);
+    }
     return c.json({
       settings: updated,
       hasConfiguredModel: router.hasConfiguredModel(),
     });
+  });
+
+  // ==================== Tools & MCP ====================
+  app.get('/api/tools', (c) => {
+    const settings = getSettings();
+    const summary = orchestrator.toolRegistry.listSummary();
+    return c.json({
+      ...summary,
+      webSettings: settings.tools.web,
+      disabledCoreTools: settings.tools.disabledCoreTools,
+      mcpConfigs: settings.tools.mcpServers,
+    });
+  });
+
+  app.post('/api/tools/web/test', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = z
+      .object({
+        web: WebToolsSettingsSchema.optional(),
+        query: z.string().max(300).optional(),
+      })
+      .parse(body);
+    const webConfig = parsed.web ?? getSettings().tools.web;
+    const result = await orchestrator.toolRegistry.testWebSearch(
+      webConfig,
+      parsed.query ?? 'today top technology news',
+    );
+    return c.json(result);
+  });
+
+  app.get('/api/mcp/servers', (c) => {
+    const settings = getSettings();
+    return c.json({
+      servers: settings.tools.mcpServers,
+      statuses: mcpManager.getStatuses(),
+    });
+  });
+
+  app.post('/api/mcp/servers', async (c) => {
+    const body = await c.req.json();
+    let incoming;
+    if (body && typeof body === 'object' && typeof (body as Record<string, unknown>).rawJson === 'string') {
+      incoming = parseMcpConfigJson((body as Record<string, unknown>).rawJson as string);
+    } else if (body && typeof body === 'object' && 'mcpServers' in (body as Record<string, unknown>)) {
+      incoming = parseMcpConfigJson(body);
+    } else {
+      incoming = [McpServerConfigSchema.parse(body)];
+    }
+
+    const validated = incoming.map((item) => {
+      const cfg = McpServerConfigSchema.parse(item);
+      if (cfg.transport === 'stdio' && !cfg.command?.trim()) {
+        throw new MiloError('VALIDATION_ERROR', `MCP 服务器 "${cfg.name}" 使用 stdio 传输但缺少 command`, 400);
+      }
+      if (cfg.transport === 'http' && !cfg.url?.trim()) {
+        throw new MiloError('VALIDATION_ERROR', `MCP 服务器 "${cfg.name}" 使用 http 传输但缺少 url`, 400);
+      }
+      return cfg;
+    });
+
+    const settings = getSettings();
+    const merged = [...settings.tools.mcpServers];
+    for (const cfg of validated) {
+      const idx = merged.findIndex((s) => s.id === cfg.id);
+      if (idx >= 0) merged[idx] = cfg;
+      else merged.push(cfg);
+    }
+
+    const updated = db.settings.updateAppSettings({
+      tools: {
+        ...settings.tools,
+        mcpServers: merged,
+      },
+    });
+
+    await mcpManager.syncServers(updated.tools.mcpServers);
+    return c.json(
+      {
+        added: validated,
+        servers: updated.tools.mcpServers,
+        statuses: mcpManager.getStatuses(),
+      },
+      201,
+    );
+  });
+
+  app.patch('/api/mcp/servers/:id', async (c) => {
+    const id = c.req.param('id');
+    const settings = getSettings();
+    const existing = settings.tools.mcpServers.find((s) => s.id === id);
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: 'MCP 服务器不存在' }, 404);
+    }
+
+    const body = await c.req.json();
+    const patch = McpServerConfigSchema.partial().parse(body);
+    const nextServer = McpServerConfigSchema.parse({
+      ...existing,
+      ...patch,
+      id: existing.id,
+    });
+
+    const nextList = settings.tools.mcpServers.map((s) => (s.id === id ? nextServer : s));
+    const updated = db.settings.updateAppSettings({
+      tools: {
+        ...settings.tools,
+        mcpServers: nextList,
+      },
+    });
+
+    await mcpManager.syncServers(updated.tools.mcpServers);
+    return c.json({
+      server: nextServer,
+      status: mcpManager.getStatus(id),
+      statuses: mcpManager.getStatuses(),
+    });
+  });
+
+  app.delete('/api/mcp/servers/:id', async (c) => {
+    const id = c.req.param('id');
+    const settings = getSettings();
+    const exists = settings.tools.mcpServers.some((s) => s.id === id);
+    if (!exists) {
+      return c.json({ error: 'NOT_FOUND', message: 'MCP 服务器不存在' }, 404);
+    }
+
+    const nextList = settings.tools.mcpServers.filter((s) => s.id !== id);
+    const updated = db.settings.updateAppSettings({
+      tools: {
+        ...settings.tools,
+        mcpServers: nextList,
+      },
+    });
+    await mcpManager.syncServers(updated.tools.mcpServers);
+    return c.json({ ok: true, statuses: mcpManager.getStatuses() });
+  });
+
+  app.post('/api/mcp/servers/:id/reconnect', async (c) => {
+    const id = c.req.param('id');
+    const settings = getSettings();
+    const exists = settings.tools.mcpServers.some((s) => s.id === id);
+    if (!exists) {
+      return c.json({ error: 'NOT_FOUND', message: 'MCP 服务器不存在' }, 404);
+    }
+    await mcpManager.syncServers(settings.tools.mcpServers);
+    const status = await mcpManager.reconnect(id);
+    return c.json({ status, statuses: mcpManager.getStatuses() });
   });
 
   app.post('/api/settings/test-llm', async (c) => {
@@ -507,10 +673,12 @@ export function createMiloServer(options?: { dbPath?: string; serveWebDist?: boo
     db,
     router,
     scheduler,
+    mcpManager,
     orchestrator,
     eventHub,
     close: () => {
       scheduler.stop();
+      void mcpManager.closeAll();
       db.close();
     },
   };

@@ -5,6 +5,7 @@ import {
   type UnifiedMessage,
   type UnifiedToolCall,
 } from '@milo/llm';
+import type { McpHostManager } from '@milo/mcp';
 import { ProfileManager, SagRecallEngine, SleepConsolidator } from '@milo/memory';
 import type { SchedulerEngine } from '@milo/scheduler';
 import {
@@ -14,7 +15,7 @@ import {
   type ToolActionCard,
 } from '@milo/shared';
 import { ContextBuilder } from './context/builder.js';
-import { BUILTIN_TOOL_DEFINITIONS, executeBuiltinTool } from './tools/builtin.js';
+import { ToolRegistry } from './tools/registry.js';
 
 export interface RunTurnOptions {
   signal?: AbortSignal;
@@ -22,36 +23,28 @@ export interface RunTurnOptions {
   onDataChanged?: (scope: 'items' | 'triggers' | 'memories' | 'profile') => void;
 }
 
-const MAX_TOOL_STEPS = 6;
-
-const TOOL_STATUS_LABELS: Record<string, string> = {
-  upsert_item: '正在保存日程 / 任务...',
-  query_items: '正在查询你的日程与待办...',
-  delete_item: '正在取消事项...',
-  link_items: '正在关联条目...',
-  schedule_trigger: '正在设定提醒触发器...',
-  manage_trigger: '正在更新提醒状态...',
-  list_triggers: '正在查看提醒列表...',
-  deep_recall: '正在执行 SAG-Mem 多跳回忆...',
-  remember: '正在写入长期记忆...',
-  forget: '正在遗忘相关记忆...',
-};
+const MAX_TOOL_STEPS = 8;
 
 export class AgentOrchestrator {
   public readonly profileManager: ProfileManager;
   public readonly sagRecall: SagRecallEngine;
   public readonly sleepConsolidator: SleepConsolidator;
   public readonly contextBuilder: ContextBuilder;
+  public readonly toolRegistry: ToolRegistry;
 
   constructor(
     private readonly db: MiloDb,
     private readonly router: ModelRouter,
     private readonly scheduler: SchedulerEngine,
     private readonly getSettings: () => AppSettings,
+    options?: { mcpManager?: McpHostManager; toolRegistry?: ToolRegistry },
   ) {
     this.profileManager = new ProfileManager(db);
     this.sagRecall = new SagRecallEngine(db, router);
     this.sleepConsolidator = new SleepConsolidator(db, router);
+    this.toolRegistry =
+      options?.toolRegistry ??
+      new ToolRegistry(getSettings, { mcpManager: options?.mcpManager });
     this.contextBuilder = new ContextBuilder(
       db,
       router,
@@ -101,6 +94,8 @@ export class AgentOrchestrator {
     const slot = this.router.getPrimary();
     const settings = this.getSettings();
     const collectedCards: ToolActionCard[] = [];
+    // Snapshot active tool definitions once per turn to keep Prompt Prefix Cache 100% stable across tool steps
+    const activeTools = this.toolRegistry.getActiveDefinitions();
 
     let built = this.contextBuilder.build({
       conversationId,
@@ -121,7 +116,7 @@ export class AgentOrchestrator {
             model: slot.model,
             systemPrompt: built.systemPrompt,
             messages: loopMessages,
-            tools: BUILTIN_TOOL_DEFINITIONS,
+            tools: activeTools,
             signal: options.signal,
           })) {
             if (ev.type === 'text_delta') {
@@ -174,10 +169,10 @@ export class AgentOrchestrator {
         for (const tc of stepToolCalls) {
           options.onEvent({
             type: 'status',
-            message: TOOL_STATUS_LABELS[tc.name] ?? `正在执行 ${tc.name}...`,
+            message: this.toolRegistry.getStatusLabel(tc.name),
           });
 
-          const res = await executeBuiltinTool(tc.name, tc.arguments, {
+          const res = await this.toolRegistry.executeTool(tc.name, tc.arguments, {
             conversationId,
             db: this.db,
             profileManager: this.profileManager,

@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type MiloDb, createMiloDb } from '@milo/db';
 import type { LLMProvider, ModelRouter, UnifiedStreamEvent } from '@milo/llm';
+import type { McpDiscoveredTool, McpHostManager } from '@milo/mcp';
 import { SchedulerEngine } from '@milo/scheduler';
-import { type ChatStreamEvent, DEFAULT_APP_SETTINGS } from '@milo/shared';
-import { AgentOrchestrator } from './index.js';
+import { type AppSettings, type ChatStreamEvent, DEFAULT_APP_SETTINGS } from '@milo/shared';
+import type { WebSearchEngine } from '@milo/web-tools';
+import { AgentOrchestrator, ToolRegistry } from './index.js';
 
 describe('@milo/agent', () => {
   let db: MiloDb;
@@ -97,5 +99,135 @@ describe('@milo/agent', () => {
     expect(res.archivedNoteId).toBeDefined();
     expect(res.content).toContain('自动归档为速记');
     expect(db.items.query({ types: ['note'] })).toHaveLength(1);
+  });
+
+  it('respects two-level tool toggles and wraps web_search output in untrusted_external_content', async () => {
+    db = createMiloDb(':memory:');
+    const scheduler = new SchedulerEngine(db, () => DEFAULT_APP_SETTINGS);
+    const settings: AppSettings = {
+      ...DEFAULT_APP_SETTINGS,
+      tools: {
+        ...DEFAULT_APP_SETTINGS.tools,
+        disabledCoreTools: ['forget'],
+        web: {
+          ...DEFAULT_APP_SETTINGS.tools.web,
+          enabled: true,
+          disabledTools: ['web_fetch'],
+        },
+      },
+    };
+
+    const mockSearch = {
+      search: vi.fn().mockResolvedValue({
+        query: 'SQLite FTS5',
+        providerUsed: 'openai',
+        summary: 'SQLite FTS5 supports full-text search.',
+        results: [{ title: 'SQLite Docs', url: 'https://sqlite.org/fts5.html', snippet: 'FTS5 overview' }],
+      }),
+    } as unknown as WebSearchEngine;
+
+    const registry = new ToolRegistry(() => settings, { webSearchEngine: mockSearch });
+    const defs = registry.getActiveDefinitions();
+    const names = defs.map((d) => d.name);
+
+    expect(names).not.toContain('forget');
+    expect(names).toContain('web_search');
+    expect(names).not.toContain('web_fetch');
+
+    const res = await registry.executeTool('web_search', JSON.stringify({ query: 'SQLite FTS5' }), {
+      conversationId: 'conv_1',
+      db,
+      profileManager: {} as never,
+      sagRecall: {} as never,
+      scheduler,
+      settings,
+    });
+
+    expect(res.output).toContain('<untrusted_external_content source="web_search" origin="openai">');
+    expect(res.output).toContain('https://sqlite.org/fts5.html');
+    expect(res.card?.entityKind).toBe('web_search');
+    expect((res.card?.meta?.citations as Array<{ url: string }>)?.[0]?.url).toBe('https://sqlite.org/fts5.html');
+  });
+
+  it('uses KV-cache-safe search_tools + call_tool when active tools exceed directToolLimit', async () => {
+    db = createMiloDb(':memory:');
+    const scheduler = new SchedulerEngine(db, () => DEFAULT_APP_SETTINGS);
+
+    const fakeMcpTools: McpDiscoveredTool[] = Array.from({ length: 12 }, (_, idx) => ({
+      serverId: 'github',
+      serverName: 'GitHub',
+      name: idx === 3 ? 'create_issue' : `tool_${idx}`,
+      llmName: idx === 3 ? 'mcp__github__create_issue' : `mcp__github__tool_${idx}`,
+      description: idx === 3 ? 'Create a new GitHub issue in a repository' : `Helper tool ${idx}`,
+      inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+      enabled: true,
+    }));
+
+    const callToolSpy = vi.fn().mockResolvedValue({
+      text: 'Issue #42 created successfully',
+      isError: false,
+      truncated: false,
+    });
+
+    const mockMcpManager = {
+      getDiscoveredTools: () => fakeMcpTools,
+      getStatuses: () => [
+        {
+          id: 'github',
+          name: 'GitHub',
+          enabled: true,
+          transport: 'stdio' as const,
+          status: 'connected' as const,
+          toolCount: fakeMcpTools.length,
+          tools: fakeMcpTools.map((t) => ({
+            name: t.name,
+            llmName: t.llmName,
+            description: t.description,
+            enabled: true,
+          })),
+        },
+      ],
+      callTool: callToolSpy,
+    } as unknown as McpHostManager;
+
+    const registry = new ToolRegistry(() => DEFAULT_APP_SETTINGS, {
+      mcpManager: mockMcpManager,
+      directToolLimit: 15,
+    });
+
+    // 10 core + 2 web + 12 MCP = 24 > 15 -> must return static core + web + search_tools + call_tool
+    const defs = registry.getActiveDefinitions();
+    const names = defs.map((d) => d.name);
+    expect(names).toContain('search_tools');
+    expect(names).toContain('call_tool');
+    expect(names).not.toContain('mcp__github__create_issue');
+
+    const ctx = {
+      conversationId: 'conv_1',
+      db,
+      profileManager: {} as never,
+      sagRecall: {} as never,
+      scheduler,
+      settings: DEFAULT_APP_SETTINGS,
+    };
+
+    const searchRes = await registry.executeTool('search_tools', JSON.stringify({ query: 'github issue' }), ctx);
+    const searchPayload = JSON.parse(searchRes.output) as {
+      tools: Array<{ name: string }>;
+    };
+    expect(searchPayload.tools[0]?.name).toBe('mcp__github__create_issue');
+
+    // Top-level definitions remain 100% immutable after search_tools (Prefix Cache safe!)
+    expect(registry.getActiveDefinitions().map((d) => d.name)).toEqual(names);
+
+    const execRes = await registry.executeTool(
+      'call_tool',
+      JSON.stringify({ name: 'mcp__github__create_issue', arguments: { title: 'Bug report' } }),
+      ctx,
+    );
+    expect(callToolSpy).toHaveBeenCalledWith('github', 'create_issue', { title: 'Bug report' });
+    expect(execRes.output).toContain('<untrusted_external_content source="mcp" origin="github/create_issue">');
+    expect(execRes.output).toContain('Issue #42 created successfully');
+    expect(execRes.card?.entityKind).toBe('mcp');
   });
 });

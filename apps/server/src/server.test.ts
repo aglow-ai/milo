@@ -89,5 +89,42 @@ describe('@milo/server API integration', () => {
     const sseBody = await sseRes.text();
     expect(sseBody).toContain('event: token');
     expect(sseBody).toContain('event: done');
+
+    // 6. Tools overview & MCP CRUD (including mcpServers JSON import)
+    const toolsRes = await ctx.app.request('/api/tools');
+    expect(toolsRes.status).toBe(200);
+    const toolsData = (await toolsRes.json()) as {
+      core: unknown[];
+      web: unknown[];
+      webSettings: { searchProvider: string };
+    };
+    expect(toolsData.core).toHaveLength(10);
+    expect(toolsData.web).toHaveLength(2);
+    expect(toolsData.webSettings.searchProvider).toBe('openai');
+
+    const importMcp = await ctx.app.request('/api/mcp/servers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rawJson: JSON.stringify({
+          mcpServers: {
+            demo: {
+              command: 'nonexistent-test-cmd',
+              args: ['--version'],
+              enabled: false,
+            },
+          },
+        }),
+      }),
+    });
+    expect(importMcp.status).toBe(201);
+    const importedData = (await importMcp.json()) as {
+      servers: Array<{ id: string; enabled: boolean }>;
+    };
+    expect(importedData.servers).toHaveLength(1);
+    expect(importedData.servers[0]?.id).toBe('demo');
+
+    const delMcp = await ctx.app.request('/api/mcp/servers/demo', { method: 'DELETE' });
+    expect(delMcp.status).toBe(200);
   });
 });
