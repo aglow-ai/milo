@@ -70,7 +70,9 @@ export function createMiloServer(options?: {
   if (options?.syncMcpOnStart !== false) {
     const initialServers = getSettings().tools.mcpServers;
     if (initialServers.length > 0) {
-      void mcpManager.syncServers(initialServers);
+      void mcpManager.syncServers(initialServers).catch((err) => {
+        console.error('[Milo MCP Startup Sync Error]', err);
+      });
     }
   }
 
@@ -87,23 +89,28 @@ export function createMiloServer(options?: {
 
   scheduler.on('sleep_tick', () => {
     const idleMinutes = getSettings().contextBudget.sleepIdleMinutes;
-    void orchestrator.sleepConsolidator.consolidateIdleConversations(idleMinutes).then((results) => {
-      for (const r of results) {
-        if (r.added + r.updated + r.superseded > 0 || r.profileUpdated) {
-          eventHub.broadcast({
-            type: 'memory_consolidated',
-            conversationId: r.conversationId,
-            added: r.added,
-            updated: r.updated,
-            superseded: r.superseded,
-          });
-          eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
-          if (r.profileUpdated) {
-            eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+    void orchestrator.sleepConsolidator
+      .consolidateIdleConversations(idleMinutes)
+      .then((results) => {
+        for (const r of results) {
+          if (r.added + r.updated + r.superseded > 0 || r.profileUpdated) {
+            eventHub.broadcast({
+              type: 'memory_consolidated',
+              conversationId: r.conversationId,
+              added: r.added,
+              updated: r.updated,
+              superseded: r.superseded,
+            });
+            eventHub.broadcast({ type: 'data_changed', scope: 'memories' });
+            if (r.profileUpdated) {
+              eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+            }
           }
         }
-      }
-    });
+      })
+      .catch((err) => {
+        console.error('[Milo SleepTick Error]', err);
+      });
   });
 
   const app = new Hono();

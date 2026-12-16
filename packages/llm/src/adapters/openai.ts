@@ -127,9 +127,32 @@ export class OpenAIAdapter implements LLMProvider {
       .map((m) => m.content);
     const instructions = [request.systemPrompt, ...extraSystems].filter(Boolean).join('\n\n');
 
+    const inputItems = this.mapResponsesInput(request) as Array<Record<string, unknown>>;
+    if (request.responseFormat?.type === 'json') {
+      // OpenAI /v1/responses strictly requires `input` messages (not just `instructions`) to contain the word "json"
+      const hasJsonWord = inputItems.some(
+        (item) => typeof item.content === 'string' && /json/i.test(item.content),
+      );
+      if (!hasJsonWord) {
+        const lastUserIdx = [...inputItems]
+          .reverse()
+          .findIndex((item) => item.role === 'user' && typeof item.content === 'string');
+        if (lastUserIdx >= 0) {
+          const targetIdx = inputItems.length - 1 - lastUserIdx;
+          const target = inputItems[targetIdx]!;
+          inputItems[targetIdx] = {
+            ...target,
+            content: `${String(target.content)}\n\n请仅输出合法 JSON 对象。`,
+          };
+        } else {
+          inputItems.push({ role: 'user', content: '请仅输出合法 JSON 对象。' });
+        }
+      }
+    }
+
     const body: Record<string, unknown> = {
       model: request.model,
-      input: this.mapResponsesInput(request),
+      input: inputItems,
       stream: true,
     };
     if (instructions) {

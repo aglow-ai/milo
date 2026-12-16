@@ -305,7 +305,11 @@ export class SleepConsolidator {
     const stale = this.db.conversations.listConversationsNeedingConsolidation(idleBeforeMs);
     const results: ConsolidationResult[] = [];
     for (const conv of stale) {
-      results.push(await this.consolidateConversation(conv.id));
+      try {
+        results.push(await this.consolidateConversation(conv.id));
+      } catch (err) {
+        console.error(`[Milo SleepConsolidator] Failed on ${conv.id}:`, err);
+      }
     }
     return results;
   }
