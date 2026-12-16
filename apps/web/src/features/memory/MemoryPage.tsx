@@ -10,11 +10,13 @@ import type {
 } from '@milo/shared';
 import { useToast } from '../../components/Toast.js';
 import { useAppShell } from '../../context/AppShellContext.js';
-import { api } from '../../lib/api.js';
+import { type MemoryCounts, api } from '../../lib/api.js';
 import { MemoryLibrary } from './MemoryLibrary.js';
 import { ProfilePanel } from './ProfilePanel.js';
 
 type MemoryTabId = 'profile' | 'list' | 'history';
+
+const PAGE_SIZE = 20;
 
 function resolveTab(raw?: string): MemoryTabId {
   if (raw === 'list' || raw === 'history' || raw === 'profile') return raw;
@@ -30,57 +32,97 @@ export function MemoryPage() {
   const activeTab = resolveTab(tab);
 
   const [sections, setSections] = useState<UserProfileSection[]>([]);
-  const [activeMemories, setActiveMemories] = useState<Memory[]>([]);
-  const [supersededMemories, setSupersededMemories] = useState<Memory[]>([]);
+  const [counts, setCounts] = useState<MemoryCounts>({
+    active: 0,
+    permanent: 0,
+    episodic: 0,
+    superseded: 0,
+  });
+
+  // Paginated list state for active / history tabs
+  const [memories, setMemories] = useState<Memory[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingList, setLoadingList] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
   const [query, setQuery] = useState('');
+  const [ttlFilter, setTtlFilter] = useState<'all' | 'permanent' | 'episodic'>('all');
   const [categoryFilter, setCategoryFilter] = useState<MemoryCategory | ''>('');
   const [consolidating, setConsolidating] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const loadProfileAndCounts = useCallback(async () => {
     try {
-      const [prof, activeRes, historyRes] = await Promise.all([
+      const [prof, meta] = await Promise.all([
         api.getProfile(),
-        api.listMemories({
-          status: 'active',
-          category: categoryFilter || undefined,
-          q: query.trim() || undefined,
-        }),
-        api.listMemories({
-          status: 'superseded',
-          category: categoryFilter || undefined,
-          q: query.trim() || undefined,
-        }),
+        api.listMemories({ status: 'active', limit: 1 }),
       ]);
       setSections(prof.sections);
-      setActiveMemories(activeRes.memories);
-      setSupersededMemories(historyRes.memories);
+      if (meta.counts) setCounts(meta.counts);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '加载记忆失败', 'error');
+      pushToast(err instanceof Error ? err.message : '加载画像失败', 'error');
     }
-  }, [categoryFilter, query, pushToast]);
+  }, [pushToast]);
+
+  const loadMemoryPage = useCallback(
+    async (offset: number, append: boolean) => {
+      if (activeTab === 'profile') return;
+      if (append) setLoadingMore(true);
+      else setLoadingList(true);
+
+      try {
+        const res = await api.listMemories({
+          status: activeTab === 'history' ? 'superseded' : 'active',
+          category: categoryFilter || undefined,
+          ttl_kind:
+            activeTab === 'list' && ttlFilter !== 'all' ? ttlFilter : undefined,
+          q: query.trim() || undefined,
+          limit: PAGE_SIZE,
+          offset,
+        });
+        setMemories((prev) => (append ? [...prev, ...res.memories] : res.memories));
+        setTotal(res.total);
+        setHasMore(res.hasMore);
+        if (res.counts) setCounts(res.counts);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '加载记忆失败', 'error');
+      } finally {
+        setLoadingList(false);
+        setLoadingMore(false);
+      }
+    },
+    [activeTab, categoryFilter, ttlFilter, query, pushToast],
+  );
 
   useEffect(() => {
-    const t = setTimeout(() => void loadAll(), query ? 180 : 0);
+    void loadProfileAndCounts();
+  }, [loadProfileAndCounts, refreshSignal]);
+
+  useEffect(() => {
+    if (activeTab === 'profile') return;
+    const t = setTimeout(() => void loadMemoryPage(0, false), query ? 180 : 0);
     return () => clearTimeout(t);
-  }, [loadAll, refreshSignal, query]);
+  }, [activeTab, loadMemoryPage, refreshSignal, query]);
 
   const profileCount = sections.reduce((sum, s) => sum + s.entries.length, 0);
 
   async function handleUpdateSection(section: ProfileSectionKey, entries: ProfileEntry[]) {
     await api.updateProfileSection(section, entries);
-    void loadAll();
+    void loadProfileAndCounts();
     pushToast('已更新个人画像', 'success');
   }
 
   async function handleEditMemory(id: string, content: string) {
-    await api.updateMemory(id, { content });
-    void loadAll();
+    const { memory } = await api.updateMemory(id, { content });
+    setMemories((prev) => prev.map((m) => (m.id === id ? memory : m)));
     pushToast('记忆已更新', 'success');
   }
 
   async function handleDeleteMemory(id: string) {
     await api.deleteMemory(id);
-    void loadAll();
+    setMemories((prev) => prev.filter((m) => m.id !== id));
+    setTotal((t) => Math.max(0, t - 1));
+    void loadProfileAndCounts();
     pushToast('已删除记忆', 'info');
   }
 
@@ -97,7 +139,10 @@ export function MemoryPage() {
       } else {
         pushToast('近期对话已全部整理完成，暂无新增内容', 'info');
       }
-      void loadAll();
+      await loadProfileAndCounts();
+      if (activeTab !== 'profile') {
+        await loadMemoryPage(0, false);
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '整理记忆失败', 'error');
     } finally {
@@ -107,8 +152,8 @@ export function MemoryPage() {
 
   const tabs: Array<{ id: MemoryTabId; label: string; count: number; Icon: typeof User }> = [
     { id: 'profile', label: '个人画像', count: profileCount, Icon: User },
-    { id: 'list', label: '记忆库', count: activeMemories.length, Icon: Brain },
-    { id: 'history', label: '历史变化', count: supersededMemories.length, Icon: History },
+    { id: 'list', label: '记忆库', count: counts.active, Icon: Brain },
+    { id: 'history', label: '历史变化', count: counts.superseded, Icon: History },
   ];
 
   return (
@@ -214,27 +259,22 @@ export function MemoryPage() {
           <ProfilePanel sections={sections} onUpdateSection={handleUpdateSection} />
         )}
 
-        {activeTab === 'list' && (
+        {(activeTab === 'list' || activeTab === 'history') && (
           <MemoryLibrary
-            memories={activeMemories}
-            mode="active"
+            memories={memories}
+            total={total}
+            hasMore={hasMore}
+            loading={loadingList}
+            loadingMore={loadingMore}
+            counts={counts}
+            mode={activeTab === 'history' ? 'superseded' : 'active'}
             query={query}
+            ttlFilter={ttlFilter}
             categoryFilter={categoryFilter}
             onQueryChange={setQuery}
+            onTtlChange={setTtlFilter}
             onCategoryChange={setCategoryFilter}
-            onEdit={handleEditMemory}
-            onDelete={handleDeleteMemory}
-          />
-        )}
-
-        {activeTab === 'history' && (
-          <MemoryLibrary
-            memories={supersededMemories}
-            mode="superseded"
-            query={query}
-            categoryFilter={categoryFilter}
-            onQueryChange={setQuery}
-            onCategoryChange={setCategoryFilter}
+            onLoadMore={() => void loadMemoryPage(memories.length, true)}
             onEdit={handleEditMemory}
             onDelete={handleDeleteMemory}
           />

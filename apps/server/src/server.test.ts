@@ -66,6 +66,25 @@ describe('@milo/server API integration', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ category: 'habit', content: '每天早上 7:30 起床跑步', importance: 0.8 }),
     });
+    await ctx.app.request('/api/memories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category: 'context', ttl_kind: 'episodic', content: '本周末计划整理书房', importance: 0.5 }),
+    });
+
+    const pagedMems = await ctx.app.request('/api/memories?status=active&limit=1&offset=0');
+    expect(pagedMems.status).toBe(200);
+    const pagedBody = (await pagedMems.json()) as {
+      memories: unknown[];
+      total: number;
+      hasMore: boolean;
+      counts: { active: number; permanent: number; episodic: number };
+    };
+    expect(pagedBody.memories).toHaveLength(1);
+    expect(pagedBody.total).toBe(2);
+    expect(pagedBody.hasMore).toBe(true);
+    expect(pagedBody.counts.permanent).toBe(1);
+    expect(pagedBody.counts.episodic).toBe(1);
 
     const exportRes = await ctx.app.request('/api/memories/export.md');
     expect(exportRes.status).toBe(200);

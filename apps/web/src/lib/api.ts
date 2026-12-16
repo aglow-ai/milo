@@ -61,6 +61,13 @@ export interface HealthInfo {
   } | null;
 }
 
+export interface MemoryCounts {
+  active: number;
+  permanent: number;
+  episodic: number;
+  superseded: number;
+}
+
 export interface ToolsOverviewResponse {
   core: ToolSummaryInfo[];
   web: ToolSummaryInfo[];
@@ -258,13 +265,28 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ entries }),
     }),
-  listMemories: (params?: { status?: string; category?: string; q?: string }) => {
+  listMemories: (params?: {
+    status?: string;
+    category?: string;
+    ttl_kind?: 'permanent' | 'episodic';
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
     const sp = new URLSearchParams();
     if (params?.status) sp.set('status', params.status);
     if (params?.category) sp.set('category', params.category);
+    if (params?.ttl_kind) sp.set('ttl_kind', params.ttl_kind);
     if (params?.q) sp.set('q', params.q);
+    if (params?.limit !== undefined) sp.set('limit', String(params.limit));
+    if (params?.offset !== undefined) sp.set('offset', String(params.offset));
     const qs = sp.toString();
-    return requestJson<{ memories: Memory[] }>(`/api/memories${qs ? `?${qs}` : ''}`);
+    return requestJson<{
+      memories: Memory[];
+      total: number;
+      hasMore: boolean;
+      counts: MemoryCounts;
+    }>(`/api/memories${qs ? `?${qs}` : ''}`);
   },
   createMemory: (input: CreateMemoryInput) =>
     requestJson<{ memory: Memory }>('/api/memories', {

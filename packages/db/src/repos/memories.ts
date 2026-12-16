@@ -91,6 +91,19 @@ export interface MemorySearchHit {
   score: number;
 }
 
+export interface MemoryCounts {
+  active: number;
+  permanent: number;
+  episodic: number;
+  superseded: number;
+}
+
+export interface MemoryPageResult {
+  items: Memory[];
+  total: number;
+  hasMore: boolean;
+}
+
 export class MemoriesRepo {
   constructor(private readonly db: SqliteClient) {}
 
@@ -230,24 +243,59 @@ export class MemoriesRepo {
     return Number(res.changes) > 0;
   }
 
-  list(options?: {
+  getCounts(): MemoryCounts {
+    const rows = this.db
+      .prepare(
+        `SELECT status, ttl_kind, COUNT(*) AS cnt
+         FROM memories
+         WHERE status != 'deleted'
+         GROUP BY status, ttl_kind`,
+      )
+      .all() as Array<{ status: MemoryStatus; ttl_kind: MemoryTtlKind | null; cnt: number }>;
+
+    const counts: MemoryCounts = { active: 0, permanent: 0, episodic: 0, superseded: 0 };
+    for (const row of rows) {
+      const n = Number(row.cnt) || 0;
+      if (row.status === 'active') {
+        counts.active += n;
+        if (row.ttl_kind === 'episodic') counts.episodic += n;
+        else counts.permanent += n;
+      } else if (row.status === 'superseded') {
+        counts.superseded += n;
+      }
+    }
+    return counts;
+  }
+
+  listPage(options?: {
     status?: MemoryStatus | 'all';
     category?: MemoryCategory;
+    ttlKind?: MemoryTtlKind;
     query?: string;
     limit?: number;
-  }): Memory[] {
-    const limit = options?.limit ?? 100;
+    offset?: number;
+  }): MemoryPageResult {
+    const limit = Math.min(100, Math.max(1, options?.limit ?? 20));
+    const offset = Math.max(0, options?.offset ?? 0);
+
     if (options?.query && options.query.trim()) {
-      const hits = this.searchFts(options.query, {
+      const allHits = this.searchFts(options.query, {
         includeSuperseded: options.status === 'all' || options.status === 'superseded',
         category: options.category,
-        limit,
-      });
-      return hits
+        ttlKind: options.ttlKind,
+        limit: 500,
+      })
         .map((h) => h.memory)
         .filter((m) =>
           options.status && options.status !== 'all' ? m.status === options.status : m.status !== 'deleted',
         );
+
+      const items = allHits.slice(offset, offset + limit);
+      return {
+        items,
+        total: allHits.length,
+        hasMore: offset + items.length < allHits.length,
+      };
     }
 
     const conditions: string[] = [];
@@ -265,17 +313,49 @@ export class MemoriesRepo {
       params.push(options.category);
     }
 
-    params.push(limit);
+    if (options?.ttlKind) {
+      conditions.push('ttl_kind = ?');
+      params.push(options.ttlKind);
+    }
+
+    const whereClause = conditions.join(' AND ');
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM memories WHERE ${whereClause}`)
+      .get(...params) as { cnt: number } | undefined;
+    const total = Number(countRow?.cnt) || 0;
 
     const rows = this.db
       .prepare(
         `SELECT * FROM memories
-         WHERE ${conditions.join(' AND ')}
-         ORDER BY importance DESC, created_at DESC
-         LIMIT ?`,
+         WHERE ${whereClause}
+         ORDER BY created_at DESC, importance DESC
+         LIMIT ? OFFSET ?`,
       )
-      .all(...params) as unknown as MemoryRow[];
-    return rows.map(mapMemory);
+      .all(...params, limit, offset) as unknown as MemoryRow[];
+
+    const items = rows.map(mapMemory);
+    return {
+      items,
+      total,
+      hasMore: offset + items.length < total,
+    };
+  }
+
+  list(options?: {
+    status?: MemoryStatus | 'all';
+    category?: MemoryCategory;
+    ttlKind?: MemoryTtlKind;
+    query?: string;
+    limit?: number;
+  }): Memory[] {
+    return this.listPage({
+      status: options?.status,
+      category: options?.category,
+      ttlKind: options?.ttlKind,
+      query: options?.query,
+      limit: options?.limit ?? 100,
+      offset: 0,
+    }).items;
   }
 
   /**
@@ -284,7 +364,12 @@ export class MemoriesRepo {
    */
   searchFts(
     query: string,
-    options?: { includeSuperseded?: boolean; category?: MemoryCategory; limit?: number },
+    options?: {
+      includeSuperseded?: boolean;
+      category?: MemoryCategory;
+      ttlKind?: MemoryTtlKind;
+      limit?: number;
+    },
   ): MemorySearchHit[] {
     const matchQuery = buildFtsMatchQuery(query, 'OR');
     if (!matchQuery) return [];
@@ -304,6 +389,12 @@ export class MemoriesRepo {
       conditions.push('m.category = ?');
       params.push(options.category);
     }
+
+    if (options?.ttlKind) {
+      conditions.push('m.ttl_kind = ?');
+      params.push(options.ttlKind);
+    }
+
     params.push(candidateLimit);
 
     const rows = this.db

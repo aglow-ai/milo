@@ -19,6 +19,7 @@ import {
   ItemStatusSchema,
   McpServerConfigSchema,
   MemoryCategorySchema,
+  MemoryTtlKindSchema,
   MiloError,
   ProfileEntrySchema,
   ProfileSectionKeySchema,
@@ -502,9 +503,29 @@ export function createMiloServer(options?: {
     const status = (c.req.query('status') as 'active' | 'superseded' | 'all' | undefined) ?? 'active';
     const categoryParam = c.req.query('category');
     const category = categoryParam ? MemoryCategorySchema.parse(categoryParam) : undefined;
+    const ttlParam = c.req.query('ttl_kind');
+    const ttlKind = ttlParam ? MemoryTtlKindSchema.parse(ttlParam) : undefined;
     const query = c.req.query('q');
-    const memories = db.memories.list({ status, category, query: query || undefined, limit: 200 });
-    return c.json({ memories });
+    const limitParam = Number(c.req.query('limit') ?? 20);
+    const offsetParam = Number(c.req.query('offset') ?? 0);
+    const limit = Number.isFinite(limitParam) ? Math.min(100, Math.max(1, Math.floor(limitParam))) : 20;
+    const offset = Number.isFinite(offsetParam) ? Math.max(0, Math.floor(offsetParam)) : 0;
+
+    const page = db.memories.listPage({
+      status,
+      category,
+      ttlKind,
+      query: query || undefined,
+      limit,
+      offset,
+    });
+    const counts = db.memories.getCounts();
+    return c.json({
+      memories: page.items,
+      total: page.total,
+      hasMore: page.hasMore,
+      counts,
+    });
   });
 
   app.post('/api/memories', async (c) => {

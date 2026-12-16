@@ -56,12 +56,12 @@ export function AppLayout() {
       const [h, itemsRes, memsRes] = await Promise.all([
         api.getHealth(),
         api.listItems({ types: 'event,task', status: 'active,in_progress' }),
-        api.listMemories({ status: 'active' }),
+        api.listMemories({ status: 'active', limit: 1 }),
       ]);
       setHealth(h);
       setCounts({
         openSchedule: itemsRes.items.length,
-        activeMemories: memsRes.memories.length,
+        activeMemories: memsRes.counts?.active ?? memsRes.memories.length,
       });
     } catch {
       // Server may still be starting
