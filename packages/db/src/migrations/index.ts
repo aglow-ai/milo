@@ -145,6 +145,16 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: 'v2_memory_keywords_and_ttl',
+    sql: `
+      ALTER TABLE memories ADD COLUMN keywords_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE memories ADD COLUMN ttl_kind TEXT NOT NULL DEFAULT 'permanent'
+        CHECK (ttl_kind IN ('permanent', 'episodic'));
+      CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories(status, ttl_kind, importance DESC);
+    `,
+  },
 ];
 
 export function runMigrations(db: SqliteClient): void {

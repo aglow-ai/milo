@@ -1,11 +1,14 @@
 import { z } from 'zod';
 import type { MiloDb } from '@milo/db';
 import { type ModelRouter, generateStructured } from '@milo/llm';
-import { formatLocalDateTime } from '@milo/shared';
+import {
+  PROFILE_SECTION_LABELS,
+  formatLocalDateTime,
+} from '@milo/shared';
 
 export interface RecallEvidence {
   id: string;
-  source: 'memory' | 'message' | 'item';
+  source: 'memory' | 'message' | 'item' | 'profile';
   timestamp: number;
   snippet: string;
   reason?: string;
@@ -36,6 +39,16 @@ interface CandidateDoc {
   snippet: string;
 }
 
+function normalizeForDedup(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\s，。！？、；：""''（）()[\]【】.,!?;:'"-]+/g, '')
+    .trim();
+}
+
+const LOCATION_HINT_REGEX =
+  /(周边|旅游|游玩|旅行|出发|去哪|景点|餐厅|美食|外卖|天气|周末|元旦|假期|度假|爬山|泡温泉|本地|附近|机票|高铁|开车|自驾|酒店|民宿|吃什么|好玩|逛街)/;
+
 export class SagRecallEngine {
   constructor(
     private readonly db: MiloDb,
@@ -57,6 +70,153 @@ export class SagRecallEngine {
       timestamp: h.memory.valid_from,
       snippet: `[${h.memory.category}] ${h.memory.content}`,
     }));
+  }
+
+  /**
+   * Contextual tail memory recall (Memory 2.0):
+   * - Combines latest user input + recent 2 turns to handle short follow-ups ("多玩一两天")
+   * - Matches memories FTS5 (content + scene keywords, ranked by BM25 × importance × lifecycle decay)
+   * - Matches relevant structured profile facets (without dumping entire profile into systemPrompt!)
+   * - Deduplicates overlapping facts across profile & memories so nothing is injected twice
+   */
+  contextualRecall(params: {
+    latestUserText: string;
+    recentUserTexts?: string[];
+    limit?: number;
+  }): RecallEvidence[] {
+    const limit = params.limit ?? 6;
+    const combinedQuery = [
+      params.latestUserText.trim(),
+      ...(params.recentUserTexts ?? []).slice(-2).map((t) => t.trim()),
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    if (!combinedQuery) return [];
+
+    const results: RecallEvidence[] = [];
+    const seenNormalized = new Set<string>();
+
+    const tryPush = (ev: RecallEvidence, dedupText: string): boolean => {
+      const norm = normalizeForDedup(dedupText);
+      if (!norm) return false;
+      for (const existing of seenNormalized) {
+        if (existing === norm || existing.includes(norm) || norm.includes(existing)) {
+          return false;
+        }
+      }
+      seenNormalized.add(norm);
+      results.push(ev);
+      return true;
+    };
+
+    // 1. FTS5 + keyword + importance + decay scored memories
+    const memHits = this.db.memories.searchFts(combinedQuery, { limit: limit + 4 });
+    const accessedIds: string[] = [];
+    for (const hit of memHits) {
+      if (results.length >= limit) break;
+      const ttlBadge = hit.memory.ttl_kind === 'episodic' ? '·近期' : '';
+      const added = tryPush(
+        {
+          id: hit.memory.id,
+          source: 'memory',
+          timestamp: hit.memory.valid_from,
+          snippet: `[${hit.memory.category}${ttlBadge}] ${hit.memory.content}`,
+        },
+        hit.memory.content,
+      );
+      if (added) accessedIds.push(hit.memory.id);
+    }
+
+    if (accessedIds.length > 0) {
+      this.db.memories.recordAccess(accessedIds);
+    }
+
+    // 2. Relevant structured profile facets (only matched facets, never blindly dumped!)
+    const sections = this.db.profile.getAllSections();
+    const lowerQuery = combinedQuery.toLowerCase();
+    const wantsLocation = LOCATION_HINT_REGEX.test(combinedQuery);
+
+    for (const sec of sections) {
+      for (const entry of sec.entries) {
+        if (results.length >= limit + 2) break;
+        const keyLower = entry.key.toLowerCase();
+        const valLower = entry.value.toLowerCase();
+        const isLocationEntry =
+          sec.section === 'identity' &&
+          /(居住|城市|所在地|位置|住址|地点)/.test(entry.key + entry.value);
+        const isCommunicationStyle =
+          sec.section === 'preferences' && /(沟通|风格|称呼|语言)/.test(entry.key);
+
+        const matchedByText =
+          lowerQuery.includes(keyLower) ||
+          valLower
+            .split(/[\s，。、；：]+/)
+            .some((token) => token.length >= 2 && lowerQuery.includes(token));
+
+        if (matchedByText || (wantsLocation && isLocationEntry) || isCommunicationStyle) {
+          tryPush(
+            {
+              id: `profile:${sec.section}:${entry.key}`,
+              source: 'profile',
+              timestamp: entry.updated_at ?? sec.updated_at,
+              snippet: `[画像/${PROFILE_SECTION_LABELS[sec.section]}] ${entry.key}：${entry.value}`,
+            },
+            entry.value,
+          );
+        }
+      }
+    }
+
+    return results.slice(0, limit);
+  }
+
+  /**
+   * Compact ~40-60 token Memory Topic Map placed in the dynamic tail so the model
+   * knows what domains of user memory exist and can call deep_recall when needed—
+   * without stuffing full memory text into systemPrompt.
+   */
+  buildTopicMap(): string {
+    const sections = this.db.profile.getAllSections();
+    const activeMemories = this.db.memories.list({ status: 'active', limit: 60 });
+
+    if (sections.length === 0 && activeMemories.length === 0) {
+      return '';
+    }
+
+    const parts: string[] = [];
+
+    // Summarize profile keys by section (keys only, not full prose!)
+    for (const sec of sections) {
+      const keys = sec.entries.map((e) => e.key).slice(0, 6);
+      if (keys.length > 0) {
+        parts.push(`${PROFILE_SECTION_LABELS[sec.section]}(${keys.join('、')})`);
+      }
+    }
+
+    // Collect top keywords across active memories not already obvious
+    const kwFreq = new Map<string, number>();
+    const catCounts = new Map<string, number>();
+    for (const mem of activeMemories) {
+      catCounts.set(mem.category, (catCounts.get(mem.category) ?? 0) + 1);
+      for (const kw of mem.keywords) {
+        kwFreq.set(kw, (kwFreq.get(kw) ?? 0) + 1);
+      }
+    }
+
+    const topKeywords = [...kwFreq.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([kw]) => kw);
+
+    if (topKeywords.length > 0) {
+      parts.push(`主题关键词(${topKeywords.join('、')})`);
+    } else if (parts.length === 0 && activeMemories.length > 0) {
+      parts.push(`长期记忆(${activeMemories.length}条)`);
+    }
+
+    if (parts.length === 0) return '';
+    return `可用用户记忆目录（共 ${activeMemories.length} 条活跃记忆，需要未展示的细节时可调用 deep_recall）：${parts.join('；')}`;
   }
 
   /**
@@ -122,60 +282,55 @@ export class SagRecallEngine {
           });
         }
 
-        // 3. Items FTS (events, tasks, notes)
-        for (const hit of this.db.items.searchFts(cleanQ, { limit: 4 })) {
-          if (selectedEvidence.has(hit.item.id)) continue;
-          const timeLabel = hit.item.start_at
-            ? formatLocalDateTime(hit.item.start_at, timezone)
-            : hit.item.due_at
-              ? `截止 ${formatLocalDateTime(hit.item.due_at, timezone)}`
-              : formatLocalDateTime(hit.item.updated_at, timezone);
-          candidates.set(hit.item.id, {
-            id: hit.item.id,
+        // 3. Items FTS (past events, tasks, notes)
+        for (const item of this.db.items.query({ keyword: cleanQ, status: 'all', limit: 4 })) {
+          if (selectedEvidence.has(item.id)) continue;
+          candidates.set(item.id, {
+            id: item.id,
             source: 'item',
-            timestamp: hit.item.start_at ?? hit.item.due_at ?? hit.item.updated_at,
-            snippet: `[${hit.item.type} | ${timeLabel}] ${hit.item.title}${hit.item.content ? `: ${hit.item.content.slice(0, 200)}` : ''}`,
+            timestamp: item.updated_at,
+            snippet: `[${item.type}/${item.status} | ${formatLocalDateTime(item.start_at ?? item.due_at ?? item.updated_at, timezone)}] ${item.title}${item.content ? `: ${item.content.slice(0, 200)}` : ''}`,
           });
         }
       }
 
       if (candidates.size === 0) break;
 
-      const candidateList = [...candidates.values()].slice(0, 15);
-
-      const judgment = await this.judgeCandidates(
-        params.query,
-        [...selectedEvidence.values()],
-        candidateList,
-        hop < maxHops,
-      );
+      const candidateList = [...candidates.values()].slice(0, 14);
+      const judgment = await this.judgeCandidates(params.query, candidateList, hop < maxHops);
 
       for (const id of judgment.selected_ids) {
         const doc = candidates.get(id);
         if (doc) {
           selectedEvidence.set(id, {
-            ...doc,
+            id: doc.id,
+            source: doc.source,
+            timestamp: doc.timestamp,
+            snippet: doc.snippet,
             reason: judgment.rationale,
           });
         }
       }
 
-      const nextQueries = judgment.next_hop_queries ?? [];
-      if (judgment.sufficient || nextQueries.length === 0) {
+      if (judgment.sufficient || judgment.next_hop_queries.length === 0) {
         break;
       }
-      currentQueries = nextQueries.slice(0, 3);
+
+      currentQueries = judgment.next_hop_queries.slice(0, 4);
     }
 
-    const evidence = [...selectedEvidence.values()].sort((a, b) => b.timestamp - a.timestamp);
-    const memoryIds = evidence.filter((e) => e.source === 'memory').map((e) => e.id);
-    this.db.memories.recordAccess(memoryIds);
+    const memoryIds = [...selectedEvidence.values()]
+      .filter((e) => e.source === 'memory')
+      .map((e) => e.id);
+    if (memoryIds.length > 0) {
+      this.db.memories.recordAccess(memoryIds);
+    }
 
     return {
       query: params.query,
       hopsUsed,
       queriesExecuted,
-      evidence,
+      evidence: [...selectedEvidence.values()].sort((a, b) => b.timestamp - a.timestamp),
     };
   }
 
@@ -183,6 +338,7 @@ export class SagRecallEngine {
     if (!this.router.hasConfiguredModel()) {
       return [query];
     }
+
     try {
       const slot = this.router.getLite();
       const res = await generateStructured(
@@ -190,31 +346,31 @@ export class SagRecallEngine {
         {
           model: slot.model,
           systemPrompt:
-            '你是个人记忆检索的查询扩展器。将用户问题扩展为 2-4 条简洁的中文/英文 BM25 关键词检索式（包含同义词、关联实体词、口语表达，例如"戒咖啡"可扩展为"咖啡 美式 拿铁 睡不着"）。输出 JSON: {"queries": [...]}',
+            '你是个人记忆检索词扩展器。根据用户的问题，拆解出 2~4 条简洁的中文/英文全文检索关键词组合（含同义词、关键实体名、可能提到的概念），用于在 SQLite FTS5 中召回历史记忆和聊天记录。',
           messages: [
             {
               role: 'user',
-              content: `用户回忆目标：${query}${timeHint ? `\n时间线索：${timeHint}` : ''}`,
+              content: `问题：${query}${timeHint ? `\n时间线索：${timeHint}` : ''}`,
             },
           ],
         },
         QueryExpansionSchema,
       );
-      return [query, ...res.queries.filter((q) => q !== query)].slice(0, 4);
+      const merged = new Set<string>([query, ...res.queries]);
+      return [...merged].slice(0, 5);
     } catch {
       return [query];
     }
   }
 
   private async judgeCandidates(
-    query: string,
-    alreadySelected: RecallEvidence[],
+    originalQuery: string,
     candidates: CandidateDoc[],
-    canExpandFurther: boolean,
-  ) {
+    allowNextHop: boolean,
+  ): Promise<z.infer<typeof JudgeSchema>> {
     if (!this.router.hasConfiguredModel()) {
       return {
-        selected_ids: candidates.slice(0, 6).map((c) => c.id),
+        selected_ids: candidates.slice(0, 5).map((c) => c.id),
         sufficient: true,
         next_hop_queries: [],
       };
@@ -222,33 +378,38 @@ export class SagRecallEngine {
 
     try {
       const slot = this.router.getLite();
-      const existingBlock =
-        alreadySelected.length > 0
-          ? alreadySelected.map((e) => `- (${e.id}) ${e.snippet}`).join('\n')
-          : '（无）';
-      const candBlock = candidates.map((c) => `- (${c.id}) ${c.snippet}`).join('\n');
+      const formatted = candidates
+        .map((c) => `- ID: ${c.id}\n  ${c.snippet}`)
+        .join('\n');
 
-      return await generateStructured(
+      const res = await generateStructured(
         slot.provider,
         {
           model: slot.model,
           systemPrompt: [
-            '你是 SAG2 多跳证据裁决器（Judge）。',
-            '根据用户查询、已有证据与本轮候选片段，筛选出真正相关的证据 ID。',
-            canExpandFurther
-              ? '如果已命中某个中间线索（如人名、地点、项目名）但还缺最终答案，设置 sufficient=false 并在 next_hop_queries 给出 1-2 个下一跳关键词检索式。'
-              : '这是最后一跳，请设置 sufficient=true。',
-            '输出 JSON: {"selected_ids":[...],"sufficient":true/false,"next_hop_queries":[...],"rationale":"简短说明"}',
+            '你是 SAG-Mem 多跳回忆系统的轻量评审器（Judge）。',
+            '任务：',
+            '1. 从候选证据中挑选与原始问题真正相关的 ID 填入 selected_ids。',
+            '2. 判断当前证据是否足以回答问题（sufficient: true/false）。',
+            allowNextHop
+              ? '3. 若证据中出现了新线索（如人名、项目代号、地点、事件）需要继续追查，将下一跳检索词填入 next_hop_queries（最多 3 条）。'
+              : '3. 这是最后一跳，next_hop_queries 必须为空数组。',
           ].join('\n'),
           messages: [
             {
               role: 'user',
-              content: `查询：${query}\n\n已有证据：\n${existingBlock}\n\n本轮候选：\n${candBlock}`,
+              content: `原始问题：${originalQuery}\n\n候选证据：\n${formatted}`,
             },
           ],
         },
         JudgeSchema,
       );
+      return {
+        selected_ids: res.selected_ids,
+        sufficient: res.sufficient,
+        next_hop_queries: res.next_hop_queries ?? [],
+        rationale: res.rationale,
+      };
     } catch {
       return {
         selected_ids: candidates.slice(0, 5).map((c) => c.id),

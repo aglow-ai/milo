@@ -87,11 +87,53 @@ describe('@milo/memory', () => {
     expect(res.evidence.map((e) => e.id)).toContain(m2.id);
   });
 
-  it('runs Sleep-Time consolidation with bi-temporal superseding and Markdown export', async () => {
+  it('uses scene keywords, deduplicates profile/memory overlap, and builds compact Topic Map', () => {
+    db = createMiloDb(':memory:');
+    const pm = new ProfileManager(db);
+    pm.mergeEntries('identity', [{ key: '居住地', value: '用户居住在上海。' }], 'user_explicit');
+
+    db.memories.create({
+      category: 'fact',
+      content: '用户居住在上海。',
+      keywords: ['城市', '周边', '出行', '上海'],
+      ttl_kind: 'permanent',
+      trust_level: 'user_explicit',
+      importance: 0.95,
+    });
+    db.memories.create({
+      category: 'preference',
+      content: '带父母出游时尽量避免泡温泉，偏好轻松休闲节奏',
+      keywords: ['父母', '老人', '旅游', '度假', '行程', '温泉'],
+      ttl_kind: 'permanent',
+      trust_level: 'inferred',
+      importance: 0.85,
+    });
+
+    const recall = new SagRecallEngine(db, { hasConfiguredModel: () => false } as unknown as ModelRouter);
+
+    // Follow-up query with zero literal overlap to "上海" still recalls both via multi-turn context + keywords!
+    const hits = recall.contextualRecall({
+      latestUserText: '多玩一两天，需要轻松一点的行程',
+      recentUserTexts: ['元旦想去周边游玩有什么推荐的'],
+      limit: 6,
+    });
+
+    expect(hits.some((h) => h.snippet.includes('上海'))).toBe(true);
+    expect(hits.some((h) => h.snippet.includes('避免泡温泉'))).toBe(true);
+    // Must never inject "用户居住在上海" twice from both profile and memories
+    expect(hits.filter((h) => h.snippet.includes('上海'))).toHaveLength(1);
+
+    const topicMap = recall.buildTopicMap();
+    expect(topicMap).toContain('基本画像(居住地)');
+    expect(topicMap).toContain('主题关键词');
+  });
+
+  it('runs batch Sleep-Time consolidation with bi-temporal superseding and Markdown export', async () => {
     db = createMiloDb(':memory:');
     const oldMem = db.memories.create({
       category: 'preference',
       content: '用户每天下午喝冰美式咖啡',
+      keywords: ['咖啡', '饮品', '下午'],
       trust_level: 'inferred',
       importance: 0.6,
     });
@@ -109,19 +151,33 @@ describe('@milo/memory', () => {
           {
             category: 'preference',
             content: '用户已经戒咖啡，下午喝咖啡容易失眠',
+            keywords: ['咖啡', '饮品', '睡眠', '忌口'],
+            ttl_kind: 'permanent',
             importance: 0.9,
             source_message_id: m.id,
             profile_update: { section: 'preferences', key: '饮品', value: '不喝咖啡' },
           },
         ],
       }),
-      JSON.stringify({ decision: 'SUPERSEDE', target_id: oldMem.id }),
+      JSON.stringify({
+        decisions: [
+          {
+            fact_index: 0,
+            decision: 'SUPERSEDE',
+            target_id: oldMem.id,
+            merged_keywords: ['咖啡', '饮品', '睡眠', '忌口'],
+          },
+        ],
+      }),
     ]);
 
     const worker = new SleepConsolidator(db, router);
     const result = await worker.consolidateConversation(conv.id);
     expect(result.superseded).toBe(1);
     expect(result.profileUpdated).toBe(true);
+
+    const active = db.memories.list({ status: 'active' });
+    expect(active[0]?.keywords).toContain('睡眠');
 
     const md = exportMemoryMarkdown(db);
     expect(md).toContain('不喝咖啡');

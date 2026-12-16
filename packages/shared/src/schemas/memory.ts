@@ -43,6 +43,9 @@ export type MemoryProvenance = z.infer<typeof MemoryProvenanceSchema>;
 export const MemoryStatusSchema = z.enum(['active', 'superseded', 'deleted']);
 export type MemoryStatus = z.infer<typeof MemoryStatusSchema>;
 
+export const MemoryTtlKindSchema = z.enum(['permanent', 'episodic']);
+export type MemoryTtlKind = z.infer<typeof MemoryTtlKindSchema>;
+
 export const ProfileEntrySchema = z.object({
   key: z.string().min(1).max(100),
   value: z.string().min(1).max(500),
@@ -63,6 +66,8 @@ export const MemorySchema = z.object({
   id: z.string(),
   category: MemoryCategorySchema,
   content: z.string().min(1).max(1000),
+  keywords: z.array(z.string()).default([]),
+  ttl_kind: MemoryTtlKindSchema.default('permanent'),
   provenance: MemoryProvenanceSchema,
   source_message_id: z.string().nullable().default(null),
   trust_level: TrustLevelSchema,
@@ -80,6 +85,8 @@ export type Memory = z.infer<typeof MemorySchema>;
 export const CreateMemoryInputSchema = z.object({
   category: MemoryCategorySchema,
   content: z.string().min(1).max(1000),
+  keywords: z.array(z.string().min(1).max(40)).max(12).optional(),
+  ttl_kind: MemoryTtlKindSchema.optional(),
   provenance: MemoryProvenanceSchema.optional(),
   source_message_id: z.string().nullable().optional(),
   trust_level: TrustLevelSchema.optional(),

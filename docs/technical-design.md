@@ -218,7 +218,7 @@ CREATE TABLE messages (
 );
 CREATE INDEX idx_messages_conv_time ON messages(conversation_id, created_at);
 
--- 2. L1 核心用户画像（按主题分节存储，常驻 System Prompt）
+-- 2. L1 核心用户画像（按主题分节存储，作为核心长期事实的结构化视图，不直接硬塞进 System Prompt）
 CREATE TABLE user_profile (
   section TEXT PRIMARY KEY, -- identity / preferences / routines / relationships / goals
   content_json TEXT NOT NULL,
@@ -227,12 +227,14 @@ CREATE TABLE user_profile (
   updated_at INTEGER NOT NULL
 );
 
--- 3. L2 双时态原子记忆（支持生命周期、冲突替代与来源溯源）
+-- 3. L2 双时态原子记忆（支持生命周期、场景触发词 keywords、冲突替代与来源溯源）
 CREATE TABLE memories (
   id TEXT PRIMARY KEY,
   category TEXT NOT NULL, -- preference / fact / habit / relationship / decision / context
   content TEXT NOT NULL,
-  content_tokens TEXT,
+  content_tokens TEXT, -- 正文 + keywords 合并分词，供 FTS5 索引
+  keywords_json TEXT NOT NULL DEFAULT '[]', -- 3-6 个场景触发词/同义词，弥补口语提问字面盲区
+  ttl_kind TEXT NOT NULL DEFAULT 'permanent' CHECK (ttl_kind IN ('permanent', 'episodic')), -- 永久事实 vs 阶段性上下文
   provenance TEXT NOT NULL, -- conversation / user_manual / external_tool
   source_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
   trust_level TEXT NOT NULL CHECK (trust_level IN ('user_explicit', 'inferred', 'external')),
@@ -355,13 +357,13 @@ sequenceDiagram
     participant Sleep as Sleep-Time Worker
 
     User->>Agent: 发送消息
-    par 热路径上下文组装 (< 50ms)
-        Agent->>DB: 读取 L1 核心画像 + 今明两日日程/高优待办快照
-        Agent->>DB: 单跳 FTS5 快检 Top-K 活跃双时态记忆
+    par 热路径上下文组装 (< 50ms，不污染顶部 System Prompt)
+        Agent->>DB: 读取今明两日日程/高优待办快照 + 极简「记忆主题目录 (Topic Map)」
+        Agent->>DB: 基于近 2 轮语境 + 场景触发词 keywords 检索 Top-K 活跃记忆（BM25×重要度×时间衰减）
     end
-    Agent->>LLM: 流式请求 (System Prompt + 上下文 + 10 个内置原语工具)
+    Agent->>LLM: 流式请求 (100% 静态 System Prompt + Tools + 历史 + 动态尾部 <current_context>)
 
-    alt 模型判断需要跨会话深挖细节
+    alt 模型看到 Topic Map 或需跨会话深挖细节
         LLM-->>Agent: Tool Call: deep_recall(query, time_hint?)
         loop 最多 3 跳 (Search → Judge → Expand)
             Agent->>SAG: Query Expansion (生成同义词/实体关联查询词)
@@ -371,18 +373,18 @@ sequenceDiagram
         SAG-->>Agent: 返回精炼证据链 (附带日期与会话出处)
     end
 
-    opt 日程/任务/提醒/显式记忆操作
+    opt 日程/任务/提醒或显式记忆操作
         LLM-->>Agent: Tool Call: upsert_item / schedule_trigger / remember
         Agent->>DB: 校验并持久化，返回结构化动作结果
     end
 
     LLM-->>User: SSE 流式回复 + 结构化确认卡片
 
-    Note over Agent,Sleep: 冷路径 (会话静默 N 分钟后或定时触发，零阻塞)
-    Agent-->>Sleep: 触发增量整理任务
+    Note over Agent,Sleep: 回合后静默异步沉淀 (回复完成 ~4 秒防抖触发，零阻塞、无需用户说“请记住”)
+    Agent-->>Sleep: 调度异步增量整理任务
     Sleep->>DB: 拉取未整理消息片段 + 相关活跃 memories
-    Sleep->>LLM: 提炼候选事实 + 判定 ADD / UPDATE / SUPERSEDE / NOOP
-    Sleep->>DB: 写入双时态变更、建立 item_links、按需刷新 L1 画像
+    Sleep->>LLM: 批量提炼候选事实 (含 keywords + ttl_kind) + 单次批量消歧 (ADD/UPDATE/SUPERSEDE/NOOP)
+    Sleep->>DB: 写入双时态变更、按需刷新/精炼 L1 核心画像
 ```
 
 #### SAG2 多跳检索（`deep_recall`）控制参数
@@ -392,19 +394,17 @@ sequenceDiagram
 - **结果去重与窗口补全**：命中某条历史消息时，顺带拉取其前后各 1 条对话（Window ±1）作为完整语境返回给主模型。
 - **可选平滑升级**：若用户后续在设置中配置了 Embedding 接口，仅需在首跳召回中叠加余弦相似度 RRF 融合，多跳框架无需改动。
 
-### 4.3 冷路径（Sleep-Time Compute）与防污染规则
-后台 Worker 在「会话静默 3 分钟后」或「每日定时整理窗口」运行，执行 4 步管线：
+### 4.3 回合后静默沉淀（Turn-End & Sleep-Time Compute）与防污染规则
+系统不再要求用户在对话中显式说“请记住”，也不在热路径中同步打断回复，而是在**每轮助手回复完成 4 秒后（防抖合并连续对话）**自动在后台异步触发，同时保留空闲兜底与压缩前 Pre-Compaction Flush：
 1. **增量读取**：仅处理 `messages.created_at > last_consolidated_msg_id` 的新增对话，避免重复扫描。
-2. **结构化事实提炼**：调用轻量模型（若未配置则复用主模型）输出严格 JSON 候选事实列表（含类别、重要度、是否含时间边界、关联实体）。
-3. **双时态冲突消解**：对每条候选事实用 FTS5 召回最相似的已有活跃 `memories`，由模型决策：
-   - `ADD`：全新事实，写入新记录（`valid_from = now`）。
-   - `UPDATE`：补充细化旧事实，更新内容并保留溯源。
-   - `SUPERSEDE`：旧事实已失效（如换工作、戒咖啡），新建新记忆并将旧记忆置为 `status = 'superseded'`、`valid_until = now`、`superseded_by = new_id`。
-   - `NOOP`：已存在或无长期价值（如一次性闲聊）。
-4. **可信度护栏与 L1 画像刷新**：
-   - 仅 `trust_level IN ('user_explicit', 'inferred')` 的高价值长期记忆允许触发 L1 画像合并；
-   - `trust_level = 'external'`（未来来自外部网页、邮件、第三方工具的内容）**严禁自动改写 `user_profile`**，从机制上阻断间接提示词注入导致的持久化记忆投毒；
-   - L1 画像总长度强制控制在 **≤ 1000 tokens**，超限时按重要度压缩合并。
+2. **结构化事实提炼（1 次 Lite 调用）**：提炼具有长期或阶段价值的原子事实，同时生成：
+   - `keywords`（3–6 个场景触发词/同义词，解决口语化提问字面不重合问题）；
+   - `ttl_kind`（`permanent` 永久稳定事实 vs `episodic` 阶段性计划/短期上下文，后者自动按 ~21 天衰减淡出热召回）；
+   - 可选 `profile_update`（仅核心身份/长期硬偏好同步更新 L1 结构化视图）。
+3. **单次批量双时态冲突消解（至多 1 次 Lite 调用）**：将全部候选事实对应的相似旧记忆一次性汇总给轻量模型做批量 `ADD / UPDATE / SUPERSEDE / NOOP` 决策，将后台调用次数从 $N+1$ 压降至 **≤ 2 次**。
+4. **可信度护栏与 L1 自动精炼**：
+   - 仅 `trust_level IN ('user_explicit', 'inferred')` 允许写入 L1；`external` 外部内容严禁改写画像；
+   - L1 仅作为结构化核心视图与按需检索来源，**绝不直接注入 `systemPrompt` 顶部**；当 L1 超过预算 80% 时后台自动合并去重。
 
 ---
 
@@ -415,20 +415,22 @@ sequenceDiagram
 个人助手的上下文膨胀不仅来自多轮闲聊，更常源于**大段工具返回结果**与**不断变肥的常驻记忆**。为兼顾响应速度、Token 成本、Prefix Cache 命中率与“压缩不失忆”，Context 管理按 **5 层防线** 设计：
 
 #### 1. 显式分桶预算与 KV-Cache 友好拼装顺序
-不为单次请求无限制堆满模型上限（避免 Context Rot 与高昂费用），而是设置可配置的**工作上下文预算**（如默认 `max_context_tokens = min(model_limit * 0.75, 24000)`），并**按稳定性从高到低排序**以最大化命中模型侧 Prompt Prefix Caching：
+不为单次请求无限制堆满模型上限（避免 Context Rot 与高昂费用），而是设置可配置的**工作上下文预算**（如默认 `max_context_tokens = min(model_limit * 0.75, 24000)`），并**彻底分离“100% 静态系统指令”与“动态个人记忆”**，最大化命中模型侧 Prompt Prefix Caching：
 
 ```mermaid
 flowchart LR
-    P1["1. 稳定前缀区: 人设 + 工具定义 + L1画像"]
-    P2["2. 会话摘要区: 结构化滚动摘要"]
-    P3["3. 活跃历史区: 近N轮对话 + 旧工具折叠"]
-    P4["4. 动态尾注区: 时间 + 近窗快照 + 快检记忆"]
+    P1["1. 100% 静态前缀: 人设 + 行为规则 + 工具定义 (不含任何记忆)"]
+    P2["2. 会话摘要区: 结构化滚动摘要 (仅长会话触发)"]
+    P3["3. 活跃历史区: 近N轮对话 + 旧工具折叠 (Append-Only)"]
+    P4["4. 动态尾注区: 时间 + 近窗日程 + 记忆目录(Topic Map) + 本轮话题相关记忆"]
     P5["5. 本轮交互区: 用户输入 + Tool Loop + 输出预留"]
 
     P1 --> P2 --> P3 --> P4 --> P5
 ```
 
-> **Prefix Cache 要点**：当前精确时间、近窗日程快照、本轮单跳快检记忆属于每轮必变的动态内容，**禁止插入 System Prompt 头部**，而应作为本轮上下文附注拼在历史消息之后、最新用户输入之前，避免每轮击穿前缀缓存。
+> **Prefix Cache 核心原则**：
+> - `systemPrompt` 中**严禁放入任何动态或可变的用户记忆/画像**，确保后台随时无感沉淀新记忆时，正在进行的会话 Prefix Cache **0 失效**；
+> - 每轮动态尾部 `<current_context>` 结合**最近 2 轮语境 + 最新输入**按话题召回 Top-K 相关记忆（自动去重），并附带一行极轻的 **Memory Topic Map**（~50 tokens），让模型既不串台、也不会漏查已知维度。
 
 #### 2. 工具结果封顶与跨轮折叠（Observation Masking）
 - **单次返回硬封顶**：任何工具输出超过阈值（如 `2,000 tokens`）时，在工具执行层截断并附带 `truncated: true` 与 `total_count`，引导模型按需缩小条件或分页查询。
