@@ -197,7 +197,6 @@ export class SagRecallEngine {
               content: `用户回忆目标：${query}${timeHint ? `\n时间线索：${timeHint}` : ''}`,
             },
           ],
-          maxTokens: 200,
         },
         QueryExpansionSchema,
       );
@@ -247,7 +246,6 @@ export class SagRecallEngine {
               content: `查询：${query}\n\n已有证据：\n${existingBlock}\n\n本轮候选：\n${candBlock}`,
             },
           ],
-          maxTokens: 350,
         },
         JudgeSchema,
       );

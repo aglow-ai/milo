@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type {
   ContentBlockParam,
+  MessageCreateParamsStreaming,
   MessageParam,
   TextBlockParam,
   Tool,
@@ -94,9 +95,10 @@ export class AnthropicAdapter implements LLMProvider {
 
   constructor(private readonly config: ProviderConfig) {
     this.id = config.id;
+    const baseURL = config.baseURL?.trim() || undefined;
     this.client = new Anthropic({
-      apiKey: config.apiKey,
-      baseURL: config.baseURL || undefined,
+      apiKey: config.apiKey?.trim(),
+      ...(baseURL ? { baseURL } : {}),
       timeout: 90_000,
     });
   }
@@ -108,42 +110,41 @@ export class AnthropicAdapter implements LLMProvider {
         .map((m) => m.content);
       const systemText = [request.systemPrompt, ...extraSystems].filter(Boolean).join('\n\n');
 
-      const systemBlocks: Array<TextBlockParam & { cache_control?: { type: 'ephemeral' } }> | undefined =
-        systemText
-          ? [
-              {
-                type: 'text',
-                text: systemText,
-                cache_control: { type: 'ephemeral' },
-              },
-            ]
-          : undefined;
+      // Minimal modern Anthropic payload: max_tokens is the only required numeric field;
+      // omit temperature unless explicitly set, and only attach system/tools when present.
+      const payload: Omit<MessageCreateParamsStreaming, 'stream'> = {
+        model: request.model,
+        max_tokens: request.maxTokens ?? 4096,
+        messages: mapMessagesForAnthropic(request.messages),
+      };
 
-      const tools: Tool[] | undefined =
-        request.tools && request.tools.length > 0
-          ? request.tools.map((t, idx) => ({
-              name: t.name,
-              description: t.description,
-              input_schema: t.parameters as Tool['input_schema'],
-              ...(idx === request.tools!.length - 1
-                ? { cache_control: { type: 'ephemeral' as const } }
-                : {}),
-            }))
-          : undefined;
+      if (systemText) {
+        payload.system = [
+          {
+            type: 'text',
+            text: systemText,
+            cache_control: { type: 'ephemeral' },
+          },
+        ];
+      }
 
-      const messages = mapMessagesForAnthropic(request.messages);
+      if (request.tools && request.tools.length > 0) {
+        const tools: Tool[] = request.tools.map((t, idx) => ({
+          name: t.name,
+          description: t.description,
+          input_schema: t.parameters as Tool['input_schema'],
+          ...(idx === request.tools!.length - 1
+            ? { cache_control: { type: 'ephemeral' as const } }
+            : {}),
+        }));
+        payload.tools = tools;
+      }
 
-      const stream = this.client.messages.stream(
-        {
-          model: request.model,
-          max_tokens: request.maxTokens ?? 4096,
-          temperature: request.temperature,
-          system: systemBlocks,
-          messages,
-          tools,
-        },
-        { signal: request.signal },
-      );
+      if (request.temperature !== undefined) {
+        payload.temperature = request.temperature;
+      }
+
+      const stream = this.client.messages.stream(payload, { signal: request.signal });
 
       let activeTool: { id: string; name: string; jsonBuf: string } | null = null;
       let finishReason: string | undefined;
@@ -228,8 +229,7 @@ export class AnthropicAdapter implements LLMProvider {
       const res = await this.chatComplete({
         model,
         messages: [{ role: 'user', content: 'Reply with OK only.' }],
-        maxTokens: 16,
-        temperature: 0,
+        maxTokens: 64,
       });
       return { ok: true, latencyMs: Date.now() - start, reply: res.text.trim() };
     } catch (err) {

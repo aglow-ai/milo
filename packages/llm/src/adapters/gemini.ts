@@ -16,9 +16,10 @@ export class GeminiAdapter implements LLMProvider {
 
   constructor(private readonly config: ProviderConfig) {
     this.id = config.id;
+    const baseUrl = config.baseURL?.trim();
     this.client = new GoogleGenAI({
-      apiKey: config.apiKey,
-      ...(config.baseURL ? { httpOptions: { baseUrl: config.baseURL } } : {}),
+      apiKey: config.apiKey?.trim(),
+      ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
     });
   }
 
@@ -65,7 +66,8 @@ export class GeminiAdapter implements LLMProvider {
           contents.push({ role: 'model', parts });
         }
       } else if (msg.role === 'tool') {
-        const toolName = msg.toolName ?? (msg.toolCallId ? callNameById.get(msg.toolCallId) : undefined) ?? 'tool';
+        const toolName =
+          msg.toolName ?? (msg.toolCallId ? callNameById.get(msg.toolCallId) : undefined) ?? 'tool';
         let responseObj: Record<string, unknown>;
         try {
           const parsed = JSON.parse(msg.content);
@@ -98,31 +100,37 @@ export class GeminiAdapter implements LLMProvider {
         .map((m) => m.content);
       const systemInstruction = [request.systemPrompt, ...extraSystems].filter(Boolean).join('\n\n');
 
-      const tools =
-        request.tools && request.tools.length > 0
-          ? [
-              {
-                functionDeclarations: request.tools.map((t) => ({
-                  name: t.name,
-                  description: t.description,
-                  parameters: t.parameters as Record<string, unknown>,
-                })),
-              },
-            ]
-          : undefined;
+      // Minimal @google/genai config: only attach fields actually needed;
+      // keep Gemini's native default temperature & thinking budget undisturbed.
+      const config: Record<string, unknown> = {};
+      if (systemInstruction) {
+        config.systemInstruction = systemInstruction;
+      }
+      if (request.tools && request.tools.length > 0) {
+        config.tools = [
+          {
+            functionDeclarations: request.tools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters,
+            })),
+          },
+        ];
+      }
+      if (request.temperature !== undefined) {
+        config.temperature = request.temperature;
+      }
+      if (request.maxTokens !== undefined) {
+        config.maxOutputTokens = request.maxTokens;
+      }
+      if (request.responseFormat?.type === 'json') {
+        config.responseMimeType = 'application/json';
+      }
 
       const stream = await this.client.models.generateContentStream({
         model: request.model,
         contents: this.mapContents(request),
-        config: {
-          systemInstruction: systemInstruction || undefined,
-          temperature: request.temperature,
-          maxOutputTokens: request.maxTokens,
-          tools: tools as never,
-          ...(request.responseFormat?.type === 'json'
-            ? { responseMimeType: 'application/json' }
-            : {}),
-        },
+        ...(Object.keys(config).length > 0 ? { config: config as never } : {}),
       });
 
       let callSeq = 0;
@@ -137,7 +145,10 @@ export class GeminiAdapter implements LLMProvider {
         }
 
         const parts = candidate?.content?.parts ?? [];
-        for (const part of parts as Array<Part & { thoughtSignature?: string }>) {
+        for (const part of parts as Array<Part & { thought?: boolean; thoughtSignature?: string }>) {
+          // Skip internal thinking parts on Gemini 3/4 reasoning models
+          if (part.thought) continue;
+
           if (part.text) {
             yield { type: 'text_delta', text: part.text };
           }
@@ -193,8 +204,6 @@ export class GeminiAdapter implements LLMProvider {
       const res = await this.chatComplete({
         model,
         messages: [{ role: 'user', content: 'Reply with OK only.' }],
-        maxTokens: 16,
-        temperature: 0,
       });
       return { ok: true, latencyMs: Date.now() - start, reply: res.text.trim() };
     } catch (err) {

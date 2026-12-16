@@ -119,8 +119,6 @@ export class ContextBuilder {
             content: `${conv.summary ? `【已有摘要】\n${conv.summary}\n\n` : ''}【待合并对话】\n${transcript}`,
           },
         ],
-        maxTokens: 1000,
-        temperature: 0.1,
       });
 
       if (res.text.trim()) {

@@ -95,7 +95,6 @@ export class SleepConsolidator {
             '4. 若无长期价值信息，返回 {"facts": []}。',
           ].join('\n'),
           messages: [{ role: 'user', content: transcript }],
-          maxTokens: 900,
         },
         ExtractedFactSchema,
       );
@@ -136,7 +135,6 @@ export class SleepConsolidator {
                   content: `新事实：[${fact.category}] ${fact.content}\n\n已有相似记忆：\n${existingBlock}`,
                 },
               ],
-              maxTokens: 250,
             },
             ResolutionSchema,
           );

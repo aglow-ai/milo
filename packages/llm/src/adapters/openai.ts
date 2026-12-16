@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import type {
+  ChatCompletionCreateParamsStreaming,
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from 'openai/resources/chat/completions.js';
@@ -20,9 +21,10 @@ export class OpenAIAdapter implements LLMProvider {
 
   constructor(private readonly config: ProviderConfig) {
     this.id = config.id;
+    const baseURL = config.baseURL?.trim() || undefined;
     this.client = new OpenAI({
-      apiKey: config.apiKey || 'ollama',
-      baseURL: config.baseURL || undefined,
+      apiKey: config.apiKey?.trim() || 'ollama',
+      ...(baseURL ? { baseURL } : {}),
       timeout: 90_000,
     });
   }
@@ -82,43 +84,45 @@ export class OpenAIAdapter implements LLMProvider {
       const messages = this.mapMessages(request);
       const tools = this.mapTools(request);
 
-      const basePayload = {
+      // Minimal modern OpenAI payload:
+      // - Never force temperature (rejected by o-series / GPT-5+ / GPT-6+ reasoning models)
+      // - Use max_completion_tokens (max_tokens is deprecated); fall back only if a legacy proxy rejects it
+      const payload: ChatCompletionCreateParamsStreaming = {
         model: request.model,
         messages,
-        tools,
-        temperature: request.temperature,
-        stream: true as const,
-        response_format:
-          request.responseFormat?.type === 'json' ? ({ type: 'json_object' } as const) : undefined,
+        stream: true,
       };
+      if (tools) payload.tools = tools;
+      if (request.maxTokens !== undefined) {
+        payload.max_completion_tokens = request.maxTokens;
+      }
+      if (request.temperature !== undefined) {
+        payload.temperature = request.temperature;
+      }
+      if (request.responseFormat?.type === 'json') {
+        payload.response_format = { type: 'json_object' };
+      }
 
-      const useCompletionTokens = /^(o[1-9]|gpt-5|gpt-6)/i.test(request.model);
       let stream;
       try {
-        stream = await this.client.chat.completions.create(
-          {
-            ...basePayload,
-            ...(request.maxTokens
-              ? useCompletionTokens
-                ? { max_completion_tokens: request.maxTokens }
-                : { max_tokens: request.maxTokens }
-              : {}),
-          },
-          { signal: request.signal },
-        );
+        stream = await this.client.chat.completions.create(payload, { signal: request.signal });
       } catch (firstErr) {
         const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
-        if (msg.includes('max_tokens') || msg.includes('max_completion_tokens') || msg.includes('temperature')) {
-          stream = await this.client.chat.completions.create(
-            {
-              model: request.model,
-              messages,
-              tools,
-              stream: true,
-              ...(request.maxTokens ? { max_completion_tokens: request.maxTokens } : {}),
-            },
-            { signal: request.signal },
-          );
+        if (
+          msg.includes('max_completion_tokens') ||
+          msg.includes('temperature') ||
+          msg.includes('response_format')
+        ) {
+          const fallback: ChatCompletionCreateParamsStreaming = {
+            model: request.model,
+            messages,
+            stream: true,
+          };
+          if (tools) fallback.tools = tools;
+          if (request.maxTokens !== undefined && msg.includes('max_completion_tokens')) {
+            fallback.max_tokens = request.maxTokens;
+          }
+          stream = await this.client.chat.completions.create(fallback, { signal: request.signal });
         } else {
           throw firstErr;
         }
@@ -202,7 +206,6 @@ export class OpenAIAdapter implements LLMProvider {
       const res = await this.chatComplete({
         model,
         messages: [{ role: 'user', content: 'Reply with OK only.' }],
-        maxTokens: 32,
       });
       return { ok: true, latencyMs: Date.now() - start, reply: res.text.trim() };
     } catch (err) {

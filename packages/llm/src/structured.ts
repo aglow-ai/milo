@@ -37,7 +37,6 @@ export async function generateStructured<T>(
     ...request,
     systemPrompt: (request.systemPrompt ?? '') + jsonSystemSuffix,
     responseFormat: { type: 'json' },
-    temperature: request.temperature ?? 0.1,
   };
 
   let lastError: unknown;

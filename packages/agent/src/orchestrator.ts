@@ -122,8 +122,6 @@ export class AgentOrchestrator {
             systemPrompt: built.systemPrompt,
             messages: loopMessages,
             tools: BUILTIN_TOOL_DEFINITIONS,
-            temperature: 0.5,
-            maxTokens: 4096,
             signal: options.signal,
           })) {
             if (ev.type === 'text_delta') {
@@ -246,8 +244,6 @@ export class AgentOrchestrator {
         model: slot.model,
         systemPrompt: '根据用户的第一条消息生成一个极简中文会话标题（不超过 14 个字，不要引号和标点）。',
         messages: [{ role: 'user', content: firstUserText.slice(0, 200) }],
-        maxTokens: 32,
-        temperature: 0.2,
       });
       const title = res.text.trim().replace(/^["'「『]|["'」』]$/g, '').slice(0, 24);
       if (title) {
