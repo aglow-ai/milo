@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Calendar, CheckCircle2, Search, Sparkles } from 'lucide-react';
+import { ArrowDown, Calendar, CheckCircle2, Search, Sparkles } from 'lucide-react';
 import type { ChatMessage, ToolActionCard } from '@milo/shared';
 import { ToolActionCardView } from '../../components/ToolActionCardView.js';
 import { formatRelativeTime, getTimeOfDayGreeting } from '../../lib/format.js';
@@ -50,15 +50,85 @@ export function MessageFeed({
   onUndoCard,
   onNavigateTab,
 }: MessageFeedProps) {
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const prevMsgCountRef = useRef(0);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
 
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+
+    if (scrolledUp && distanceFromBottom > 24) {
+      autoScrollRef.current = false;
+      setShowScrollBtn(true);
+    } else if (distanceFromBottom <= 48) {
+      autoScrollRef.current = true;
+      setShowScrollBtn(false);
+    } else if (!autoScrollRef.current && distanceFromBottom > 80) {
+      setShowScrollBtn(true);
+    }
+  }, []);
+
+  const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      autoScrollRef.current = false;
+      const el = scrollRef.current;
+      if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 48) {
+        setShowScrollBtn(true);
+      }
+    }
+  }, []);
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    autoScrollRef.current = true;
+    setShowScrollBtn(false);
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  // Re-engage auto-scroll when user sends a new message or switches conversation
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, streamText, streamCards, statusLabel]);
+    const lastMsg = messages[messages.length - 1];
+    const isNewUserMessage = messages.length > prevMsgCountRef.current && lastMsg?.role === 'user';
+    const switchedConversation = prevMsgCountRef.current > 0 && messages.length === 0;
+    prevMsgCountRef.current = messages.length;
+
+    if (isNewUserMessage || switchedConversation) {
+      scrollToBottom(isNewUserMessage);
+    } else if (autoScrollRef.current) {
+      scrollToBottom(false);
+    }
+  }, [messages, scrollToBottom]);
+
+  // Follow streaming output ONLY while sticky auto-scroll is active (instant scrollTop avoids fighting wheel)
+  useEffect(() => {
+    if (!autoScrollRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, [streamText, streamCards, statusLabel]);
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
-      <div className="mx-auto max-w-[780px] space-y-6">
+    <div className="relative flex-1 min-h-0 flex flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onWheel={handleWheel}
+        className="flex-1 overflow-y-auto px-4 py-6 sm:px-8"
+      >
+        <div className="mx-auto max-w-[780px] space-y-6">
         {messages.length === 0 && !streaming ? (
           <div className="pt-8 pb-6 text-center animate-fade-up">
             <div
@@ -217,8 +287,25 @@ export function MessageFeed({
             )}
           </>
         )}
-        <div ref={endRef} />
+        </div>
       </div>
+
+      {showScrollBtn && (
+        <button
+          type="button"
+          onClick={() => scrollToBottom(true)}
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12px] font-medium transition hover:opacity-95 cursor-pointer"
+          style={{
+            background: 'var(--bg-surface)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+            boxShadow: 'var(--shadow-float)',
+          }}
+        >
+          <ArrowDown className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+          {streaming ? '回到底部查看最新输出' : '回到底部'}
+        </button>
+      )}
     </div>
   );
 }
