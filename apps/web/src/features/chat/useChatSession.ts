@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import type { ChatMessage, Conversation, ToolActionCard } from '@milo/shared';
+import type { ChatMessage, ChatStreamEvent, Conversation, ToolActionCard } from '@milo/shared';
 import { useToast } from '../../components/Toast.js';
 import { api } from '../../lib/api.js';
 
@@ -17,10 +17,13 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
   const [statusLabel, setStatusLabel] = useState('');
   const [consolidating, setConsolidating] = useState(false);
 
-  const abortRef = useRef<AbortController | null>(null);
+  // Only aborts the local HTTP SSE viewer connection; never stops the backend Agent run!
+  const viewAbortRef = useRef<AbortController | null>(null);
   const skipNextLoadRef = useRef(false);
+  const activeConvIdRef = useRef<string | null>(conversationId ?? null);
 
   const activeConvId = conversationId ?? null;
+  activeConvIdRef.current = activeConvId;
   const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
 
   const selectConversation = useCallback(
@@ -44,13 +47,125 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
     }
   }, [activeConvId, selectConversation]);
 
-  const loadMessages = useCallback(async (convId: string) => {
-    try {
-      const { messages: list } = await api.getMessages(convId);
-      setMessages(list);
-    } catch {
-      setMessages([]);
-    }
+  const handleStreamEvent = useCallback(
+    (convId: string, ev: ChatStreamEvent) => {
+      if (activeConvIdRef.current !== convId) return;
+      if (ev.type === 'status') {
+        setStatusLabel(ev.message);
+      } else if (ev.type === 'token') {
+        setStatusLabel('');
+        setStreamText((prev) => prev + ev.text);
+      } else if (ev.type === 'tool_action') {
+        setStreamCards((prev) =>
+          prev.some((c) => c.id === ev.card.id) ? prev : [...prev, ev.card],
+        );
+        onGlanceRefresh();
+      } else if (ev.type === 'conversation_updated') {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === ev.conversation.id ? ev.conversation : c)),
+        );
+      } else if (ev.type === 'done') {
+        setMessages((prev) =>
+          prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
+        );
+        setStreamText('');
+        setStreamCards([]);
+        setStatusLabel('');
+        setStreaming(false);
+        void loadConversations();
+        onGlanceRefresh();
+      } else if (ev.type === 'error') {
+        if (ev.code !== 'ABORTED') {
+          pushToast(ev.message, 'error');
+        }
+        setStatusLabel('');
+        setStreaming(false);
+      }
+    },
+    [loadConversations, onGlanceRefresh, pushToast],
+  );
+
+  const attachToRunningStream = useCallback(
+    async (convId: string) => {
+      viewAbortRef.current?.abort();
+      const controller = new AbortController();
+      viewAbortRef.current = controller;
+
+      setStreaming(true);
+      setStreamText('');
+      setStreamCards([]);
+      setStatusLabel('正在恢复实时回复...');
+
+      try {
+        await api.attachConversationStream(
+          convId,
+          (ev) => {
+            if (ev.type === 'idle') {
+              // Run finished just before we re-attached -> fetch final persisted messages
+              void api.getMessages(convId).then((res) => {
+                if (activeConvIdRef.current === convId) {
+                  setMessages(res.messages);
+                  setStreaming(false);
+                  setStreamText('');
+                  setStreamCards([]);
+                  setStatusLabel('');
+                }
+              });
+              return;
+            }
+            handleStreamEvent(convId, ev);
+          },
+          controller.signal,
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          setStreaming(false);
+          setStatusLabel('');
+        }
+      } finally {
+        if (viewAbortRef.current === controller) {
+          viewAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && activeConvIdRef.current === convId) {
+          setStreaming(false);
+          setStatusLabel('');
+        }
+      }
+    },
+    [handleStreamEvent],
+  );
+
+  const loadMessages = useCallback(
+    async (convId: string) => {
+      viewAbortRef.current?.abort();
+      viewAbortRef.current = null;
+      setStreaming(false);
+      setStreamText('');
+      setStreamCards([]);
+      setStatusLabel('');
+
+      try {
+        const { messages: list, activeRun } = await api.getMessages(convId);
+        if (activeConvIdRef.current !== convId) return;
+        setMessages(list);
+        if (activeRun) {
+          void attachToRunningStream(convId);
+        }
+      } catch {
+        if (activeConvIdRef.current === convId) {
+          setMessages([]);
+        }
+      }
+    },
+    [attachToRunningStream],
+  );
+
+  // Clean up local viewer stream on unmount (does NOT stop backend Agent!)
+  useEffect(() => {
+    return () => {
+      viewAbortRef.current?.abort();
+      viewAbortRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -65,20 +180,25 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
     if (activeConvId) {
       void loadMessages(activeConvId);
     } else {
+      viewAbortRef.current?.abort();
       setMessages([]);
+      setStreaming(false);
+      setStreamText('');
+      setStreamCards([]);
+      setStatusLabel('');
     }
   }, [activeConvId, loadMessages]);
 
   const createNewChat = useCallback(async () => {
-    if (streaming) return;
     const { conversation } = await api.createConversation('新对话');
     setConversations((prev) => [conversation, ...prev]);
     setMessages([]);
     selectConversation(conversation.id);
-  }, [streaming, selectConversation]);
+  }, [selectConversation]);
 
   const deleteConversation = useCallback(
     async (id: string) => {
+      await api.stopConversation(id).catch(() => {});
       await api.deleteConversation(id);
       setConversations((prev) => prev.filter((c) => c.id !== id));
       if (activeConvId === id) {
@@ -102,6 +222,7 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
         skipNextLoadRef.current = true;
         selectConversation(conversation.id, true);
         convId = conversation.id;
+        activeConvIdRef.current = convId;
       }
 
       const optimisticUser: ChatMessage = {
@@ -118,38 +239,15 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
       setStreamCards([]);
       setStatusLabel('思考中...');
 
+      viewAbortRef.current?.abort();
       const controller = new AbortController();
-      abortRef.current = controller;
+      viewAbortRef.current = controller;
 
       try {
         await api.streamMessage(
           convId,
           text,
-          (ev) => {
-            if (ev.type === 'status') {
-              setStatusLabel(ev.message);
-            } else if (ev.type === 'token') {
-              setStatusLabel('');
-              setStreamText((prev) => prev + ev.text);
-            } else if (ev.type === 'tool_action') {
-              setStreamCards((prev) => [...prev, ev.card]);
-              onGlanceRefresh();
-            } else if (ev.type === 'conversation_updated') {
-              setConversations((prev) =>
-                prev.map((c) => (c.id === ev.conversation.id ? ev.conversation : c)),
-              );
-            } else if (ev.type === 'done') {
-              setMessages((prev) => [...prev, ev.message]);
-              setStreamText('');
-              setStreamCards([]);
-              setStatusLabel('');
-              void loadConversations();
-              onGlanceRefresh();
-            } else if (ev.type === 'error') {
-              pushToast(ev.message, 'error');
-              setStatusLabel('');
-            }
-          },
+          (ev) => handleStreamEvent(convId, ev),
           controller.signal,
         );
       } catch (err) {
@@ -157,19 +255,27 @@ export function useChatSession(refreshSignal: number, onGlanceRefresh: () => voi
           pushToast(err instanceof Error ? err.message : '发送失败', 'error');
         }
       } finally {
-        setStreaming(false);
-        setStatusLabel('');
-        abortRef.current = null;
+        if (viewAbortRef.current === controller) {
+          viewAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && activeConvIdRef.current === convId) {
+          setStreaming(false);
+          setStatusLabel('');
+        }
       }
     },
-    [activeConvId, streaming, selectConversation, loadConversations, onGlanceRefresh, pushToast],
+    [activeConvId, streaming, selectConversation, handleStreamEvent, pushToast],
   );
 
   const stopStreaming = useCallback(() => {
-    abortRef.current?.abort();
+    if (activeConvId) {
+      void api.stopConversation(activeConvId).catch(() => {});
+    }
+    viewAbortRef.current?.abort();
+    viewAbortRef.current = null;
     setStreaming(false);
     setStatusLabel('');
-  }, []);
+  }, [activeConvId]);
 
   const consolidateCurrent = useCallback(async () => {
     if (!activeConvId || consolidating) return;

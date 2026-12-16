@@ -126,5 +126,30 @@ describe('@milo/server API integration', () => {
 
     const delMcp = await ctx.app.request('/api/mcp/servers/demo', { method: 'DELETE' });
     expect(delMcp.status).toBe(200);
+
+    // 7. Reconnect stream replays recently-finished run & returns idle on quiet conversations
+    const msgsWithRun = await ctx.app.request(`/api/conversations/${conversation.id}/messages`);
+    expect(msgsWithRun.status).toBe(200);
+    const msgsBody = (await msgsWithRun.json()) as { activeRun: unknown };
+    expect(msgsBody.activeRun).toBeNull();
+
+    const replayStream = await ctx.app.request(`/api/conversations/${conversation.id}/stream`);
+    expect(replayStream.status).toBe(200);
+    expect(await replayStream.text()).toContain('event: done');
+
+    const quietConvRes = await ctx.app.request('/api/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '空闲会话' }),
+    });
+    const { conversation: quietConv } = (await quietConvRes.json()) as { conversation: { id: string } };
+    const idleStream = await ctx.app.request(`/api/conversations/${quietConv.id}/stream`);
+    expect(idleStream.status).toBe(200);
+    expect(await idleStream.text()).toContain('event: idle');
+
+    const stopRes = await ctx.app.request(`/api/conversations/${conversation.id}/stop`, {
+      method: 'POST',
+    });
+    expect(stopRes.status).toBe(200);
   });
 });

@@ -12,6 +12,7 @@ import type {
   ProfileEntry,
   ProfileSectionKey,
   ProviderConfig,
+  ToolActionCard,
   ToolSummaryInfo,
   Trigger,
   TriggerAction,
@@ -19,6 +20,14 @@ import type {
   UserProfileSection,
   WebToolsSettings,
 } from '@milo/shared';
+
+export interface ActiveRunSnapshot {
+  conversationId: string;
+  text: string;
+  cards: ToolActionCard[];
+  status: string;
+  startedAt: number;
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -88,9 +97,57 @@ export const api = {
   deleteConversation: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/conversations/${id}`, { method: 'DELETE' }),
   getMessages: (conversationId: string) =>
-    requestJson<{ conversation: Conversation; messages: ChatMessage[] }>(
-      `/api/conversations/${conversationId}/messages`,
-    ),
+    requestJson<{
+      conversation: Conversation;
+      messages: ChatMessage[];
+      activeRun: ActiveRunSnapshot | null;
+    }>(`/api/conversations/${conversationId}/messages`),
+
+  stopConversation: (conversationId: string) =>
+    requestJson<{ ok: boolean; stopped: boolean }>(`/api/conversations/${conversationId}/stop`, {
+      method: 'POST',
+    }),
+
+  async attachConversationStream(
+    conversationId: string,
+    onEvent: (event: ChatStreamEvent | { type: 'idle' }) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await fetch(`/api/conversations/${conversationId}/stream`, {
+      method: 'GET',
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() ?? '';
+
+      for (const chunk of chunks) {
+        const dataLines = chunk
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length === 0) continue;
+        try {
+          const parsed = JSON.parse(dataLines.join('\n')) as ChatStreamEvent | { type: 'idle' };
+          onEvent(parsed);
+        } catch {
+          // Ignore malformed keepalive chunks
+        }
+      }
+    }
+  },
 
   async streamMessage(
     conversationId: string,

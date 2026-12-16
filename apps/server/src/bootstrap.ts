@@ -28,6 +28,7 @@ import {
   WebToolsSettingsSchema,
   parseIsoToMs,
 } from '@milo/shared';
+import { ActiveRunManager } from './active-runs.js';
 import { EventHub } from './event-hub.js';
 
 export interface MiloServerContext {
@@ -37,6 +38,7 @@ export interface MiloServerContext {
   scheduler: SchedulerEngine;
   mcpManager: McpHostManager;
   orchestrator: AgentOrchestrator;
+  activeRuns: ActiveRunManager;
   eventHub: EventHub;
   close(): void;
 }
@@ -54,6 +56,7 @@ export function createMiloServer(options?: {
   const scheduler = new SchedulerEngine(db, getSettings);
   const mcpManager = new McpHostManager();
   const orchestrator = new AgentOrchestrator(db, router, scheduler, getSettings, { mcpManager });
+  const activeRuns = new ActiveRunManager();
   const eventHub = new EventHub();
 
   if (options?.syncMcpOnStart !== false) {
@@ -203,7 +206,8 @@ export function createMiloServer(options?: {
     const messages = db.conversations
       .listMessages(id)
       .filter((m) => m.role === 'user' || (m.role === 'assistant' && m.content.trim().length > 0));
-    return c.json({ conversation: conv, messages });
+    const activeRun = activeRuns.getSnapshot(id);
+    return c.json({ conversation: conv, messages, activeRun });
   });
 
   app.post('/api/conversations/:id/messages', async (c) => {
@@ -213,15 +217,27 @@ export function createMiloServer(options?: {
 
     const conv = db.conversations.getById(id);
     if (!conv) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
+    if (activeRuns.isRunning(id)) {
+      return c.json({ error: 'CONFLICT', message: '当前会话正在生成回复，请稍候' }, 409);
+    }
 
     return streamSSE(
       c,
       async (stream) => {
-        const abortController = new AbortController();
-        stream.onAbort(() => abortController.abort());
-
         let writeChain = Promise.resolve();
-        const enqueueEvent = (ev: { type: string }) => {
+        let resolveDone: (() => void) | null = null;
+        let finished = false;
+        const donePromise = new Promise<void>((res) => {
+          resolveDone = res;
+        });
+        const finishStream = () => {
+          if (!finished) {
+            finished = true;
+            resolveDone?.();
+          }
+        };
+
+        const listener = (ev: { type: string }) => {
           writeChain = writeChain
             .then(async () => {
               if (!stream.closed && !stream.aborted) {
@@ -234,14 +250,25 @@ export function createMiloServer(options?: {
             .catch(() => {});
         };
 
-        await orchestrator.runTurn(id, parsed.content, {
-          signal: abortController.signal,
-          onEvent: enqueueEvent,
+        // Start decoupled background run: HTTP disconnect only unsubscribes viewer, never aborts Agent!
+        const unsubscribe = activeRuns.startRun({
+          conversationId: id,
+          content: parsed.content,
+          orchestrator,
+          initialSubscriber: listener,
           onDataChanged: (scope) => {
             eventHub.broadcast({ type: 'data_changed', scope });
           },
+          onRunFinished: finishStream,
         });
 
+        stream.onAbort(() => {
+          unsubscribe();
+          finishStream();
+        });
+
+        await donePromise;
+        unsubscribe();
         await writeChain;
       },
       async (err, stream) => {
@@ -258,6 +285,75 @@ export function createMiloServer(options?: {
         }
       },
     );
+  });
+
+  // Re-attach to an ongoing background Agent turn (e.g. after switching pages or refreshing)
+  app.get('/api/conversations/:id/stream', (c) => {
+    const id = c.req.param('id');
+    const conv = db.conversations.getById(id);
+    if (!conv) return c.json({ error: 'NOT_FOUND', message: '会话不存在' }, 404);
+
+    return streamSSE(c, async (stream) => {
+      let writeChain = Promise.resolve();
+      let resolveDone: (() => void) | null = null;
+      let finished = false;
+      const donePromise = new Promise<void>((res) => {
+        resolveDone = res;
+      });
+      const finishStream = () => {
+        if (!finished) {
+          finished = true;
+          resolveDone?.();
+        }
+      };
+
+      const listener = (ev: { type: string }) => {
+        writeChain = writeChain
+          .then(async () => {
+            if (!stream.closed && !stream.aborted) {
+              await stream.writeSSE({
+                event: ev.type,
+                data: JSON.stringify(ev),
+              });
+            }
+          })
+          .catch(() => {});
+      };
+
+      const sub = activeRuns.subscribe(id, listener, {
+        replaySnapshot: true,
+        onFinished: finishStream,
+      });
+      if (!sub) {
+        // No active run (likely finished right before reconnect) -> tell client to sync from DB
+        await stream.writeSSE({
+          event: 'idle',
+          data: JSON.stringify({ type: 'idle' }),
+        });
+        return;
+      }
+
+      if (sub.alreadyFinished) {
+        await writeChain;
+        return;
+      }
+
+      stream.onAbort(() => {
+        sub.unsubscribe();
+        finishStream();
+      });
+
+      await donePromise;
+      sub.unsubscribe();
+      await writeChain;
+    });
+  });
+
+  // Explicit user stop button (the ONLY way an in-flight Agent turn is aborted)
+  app.post('/api/conversations/:id/stop', (c) => {
+    const id = c.req.param('id');
+    const stopped = activeRuns.stopRun(id);
+    return c.json({ ok: true, stopped });
   });
 
   // ==================== Items (Events / Tasks / Notes) ====================
@@ -675,8 +771,10 @@ export function createMiloServer(options?: {
     scheduler,
     mcpManager,
     orchestrator,
+    activeRuns,
     eventHub,
     close: () => {
+      activeRuns.abortAll();
       scheduler.stop();
       void mcpManager.closeAll();
       db.close();

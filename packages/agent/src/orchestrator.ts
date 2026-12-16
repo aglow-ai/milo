@@ -221,6 +221,31 @@ export class AgentOrchestrator {
 
       return savedAssistant;
     } catch (err) {
+      const isAborted =
+        options.signal?.aborted ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' ||
+            err.message.toLowerCase().includes('aborted')));
+
+      if (isAborted) {
+        // Persist any partial output generated before explicit stop so user never loses work
+        if (finalAssistantText.trim() || collectedCards.length > 0) {
+          const partialContent = finalAssistantText.trim()
+            ? `${finalAssistantText.trim()}\n\n*(已手动停止生成)*`
+            : '*(已手动停止生成)*';
+          const savedPartial = this.db.conversations.addMessage({
+            conversation_id: conversationId,
+            role: 'assistant',
+            content: partialContent,
+            tool_actions: collectedCards,
+          });
+          options.onEvent({ type: 'done', message: savedPartial });
+          return savedPartial;
+        }
+        options.onEvent({ type: 'error', code: 'ABORTED', message: '已停止生成' });
+        return null;
+      }
+
       console.error('[Milo Agent Error]', err);
       const code = err instanceof LLMError ? err.code : 'AGENT_ERROR';
       const message = err instanceof Error ? err.message : String(err);

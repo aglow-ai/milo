@@ -132,7 +132,13 @@ export class WebSearchEngine {
       if (!openaiCreds) {
         throw new Error('未配置 OpenAI 联网搜索 API Key，请前往「设置 → 工具与 MCP」配置。');
       }
-      res = await this.searchOpenAI(query, maxResults, params.recencyDays, openaiCreds, web.timeoutMs);
+      res = await this.searchOpenAI(
+        query,
+        maxResults,
+        params.recencyDays,
+        openaiCreds,
+        Math.max(web.timeoutMs, 45_000),
+      );
     } else if (mode === 'tavily') {
       if (!tavilyKey) throw new Error('未配置 Tavily API Key，请前往「设置 → 工具与 MCP」配置。');
       res = await this.searchTavily(query, maxResults, params.recencyDays, tavilyKey, web.timeoutMs);
@@ -151,7 +157,13 @@ export class WebSearchEngine {
       } else if (searxngUrl) {
         res = await this.searchSearxng(query, maxResults, searxngUrl, web.timeoutMs);
       } else if (openaiCreds) {
-        res = await this.searchOpenAI(query, maxResults, params.recencyDays, openaiCreds, web.timeoutMs);
+        res = await this.searchOpenAI(
+          query,
+          maxResults,
+          params.recencyDays,
+          openaiCreds,
+          Math.max(web.timeoutMs, 45_000),
+        );
       } else {
         throw new Error('尚未配置任何可用的联网搜索凭据，请前往「设置 → 工具与 MCP」配置 OpenAI / Tavily / Brave / SearXNG。');
       }
