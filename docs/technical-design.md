@@ -2,7 +2,7 @@
 
 > **文档状态**：Draft v2.0  
 > **最后更新**：2026-12-16  
-> **关联文档**：[产品需求文档（PRD）](./requirements.md)
+> **关联文档**：[产品需求文档（PRD）](./requirements.md) · [工具系统、Web 联网与 MCP 集成方案](./tools-and-mcp-design.md)
 
 ---
 
