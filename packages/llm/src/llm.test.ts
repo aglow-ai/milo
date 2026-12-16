@@ -81,7 +81,7 @@ describe('@milo/llm', () => {
           name: 'Claude',
           type: 'anthropic' as const,
           apiKey: 'sk-ant-test',
-          defaultModel: 'claude-sonnet-4-20250514',
+          defaultModel: 'claude-sonnet-5-5',
           enabled: true,
         },
         {
@@ -89,12 +89,12 @@ describe('@milo/llm', () => {
           name: 'Gemini',
           type: 'gemini' as const,
           apiKey: 'AIza-test',
-          defaultModel: 'gemini-2.5-flash',
+          defaultModel: 'gemini-3.8-flash',
           enabled: true,
         },
       ],
-      primarySlot: { providerId: 'claude', model: 'claude-sonnet-4-20250514' },
-      liteSlot: { providerId: 'gemini', model: 'gemini-2.5-flash' },
+      primarySlot: { providerId: 'claude', model: 'claude-sonnet-5-5' },
+      liteSlot: { providerId: 'gemini', model: 'gemini-3.8-flash' },
     };
 
     const router = new ModelRouter(() => settings);

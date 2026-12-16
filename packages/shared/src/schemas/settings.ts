@@ -58,7 +58,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
       type: 'openai',
       apiKey: '',
       baseURL: 'https://api.openai.com/v1',
-      defaultModel: 'gpt-4o-mini',
+      defaultModel: 'gpt-6.3-astra',
       enabled: true,
     },
     {
@@ -67,7 +67,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
       type: 'gemini',
       apiKey: '',
       baseURL: '',
-      defaultModel: 'gemini-2.5-flash',
+      defaultModel: 'gemini-3.8-flash',
       enabled: false,
     },
     {
@@ -76,13 +76,13 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
       type: 'anthropic',
       apiKey: '',
       baseURL: '',
-      defaultModel: 'claude-sonnet-4-20250514',
+      defaultModel: 'claude-sonnet-5-5',
       enabled: false,
     },
   ],
   primarySlot: {
     providerId: 'openai-default',
-    model: 'gpt-4o-mini',
+    model: 'gpt-6.3-astra',
   },
   liteSlot: null,
   notifications: {

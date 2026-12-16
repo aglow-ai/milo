@@ -27,19 +27,19 @@ const PROVIDER_META: Record<
   openai: {
     badge: 'OpenAI 协议',
     desc: '兼容 OpenAI、DeepSeek、OpenRouter、SiliconFlow 及本地 Ollama',
-    presets: ['gpt-4o-mini', 'gpt-4o', 'deepseek-chat', 'qwen2.5:14b'],
+    presets: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-luna', 'deepseek-flash'],
     placeholderUrl: 'https://api.openai.com/v1',
   },
   gemini: {
     badge: 'Google 原生',
     desc: '原生接入 Google Gemini API（支持上下文缓存与原生结构化 JSON）',
-    presets: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    presets: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
     placeholderUrl: '留空使用 Google 官方端点',
   },
   anthropic: {
     badge: 'Anthropic 原生',
     desc: '原生接入 Claude Messages API（自动开启 Prompt Prefix Cache 降本 90%）',
-    presets: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-latest'],
+    presets: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-sonnet-4-6'],
     placeholderUrl: '留空使用 Anthropic 官方端点',
   },
 };
