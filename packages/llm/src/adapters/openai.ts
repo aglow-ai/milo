@@ -18,18 +18,26 @@ export class OpenAIAdapter implements LLMProvider {
   public readonly type = 'openai' as const;
   public readonly id: string;
   private readonly client: OpenAI;
+  private readonly baseURL: string;
+  private readonly apiKey: string;
+  private readonly isOfficialOpenAI: boolean;
 
   constructor(private readonly config: ProviderConfig) {
     this.id = config.id;
-    const baseURL = config.baseURL?.trim() || undefined;
+    const trimmedUrl = config.baseURL?.trim() || 'https://api.openai.com/v1';
+    this.baseURL = trimmedUrl.replace(/\/+$/, '');
+    this.apiKey = config.apiKey?.trim() || 'ollama';
+    this.isOfficialOpenAI =
+      !config.baseURL?.trim() || /^https:\/\/api\.openai\.com(\/|$)/i.test(this.baseURL);
+
     this.client = new OpenAI({
-      apiKey: config.apiKey?.trim() || 'ollama',
-      ...(baseURL ? { baseURL } : {}),
+      apiKey: this.apiKey,
+      baseURL: this.baseURL,
       timeout: 90_000,
     });
   }
 
-  private mapMessages(request: UnifiedChatRequest): ChatCompletionMessageParam[] {
+  private mapChatMessages(request: UnifiedChatRequest): ChatCompletionMessageParam[] {
     const out: ChatCompletionMessageParam[] = [];
     if (request.systemPrompt) {
       out.push({ role: 'system', content: request.systemPrompt });
@@ -67,7 +75,7 @@ export class OpenAIAdapter implements LLMProvider {
     return out;
   }
 
-  private mapTools(request: UnifiedChatRequest): ChatCompletionTool[] | undefined {
+  private mapChatTools(request: UnifiedChatRequest): ChatCompletionTool[] | undefined {
     if (!request.tools || request.tools.length === 0) return undefined;
     return request.tools.map((t) => ({
       type: 'function',
@@ -79,127 +87,300 @@ export class OpenAIAdapter implements LLMProvider {
     }));
   }
 
-  async *chatStream(request: UnifiedChatRequest): AsyncIterable<UnifiedStreamEvent> {
-    try {
-      const messages = this.mapMessages(request);
-      const tools = this.mapTools(request);
-
-      // Minimal modern OpenAI payload:
-      // - Never force temperature (rejected by o-series / GPT-5+ / GPT-6+ reasoning models)
-      // - Use max_completion_tokens (max_tokens is deprecated); fall back only if a legacy proxy rejects it
-      // - GPT-6+ models require reasoning_effort: 'none' when using function tools in /v1/chat/completions
-      type OpenAIStreamPayload = Omit<ChatCompletionCreateParamsStreaming, 'reasoning_effort'> & {
-        reasoning_effort?: string;
-      };
-      const payload: OpenAIStreamPayload = {
-        model: request.model,
-        messages,
-        stream: true,
-      };
-      if (tools) {
-        payload.tools = tools;
-        if (/^gpt-6/i.test(request.model)) {
-          payload.reasoning_effort = 'none';
+  private mapResponsesInput(request: UnifiedChatRequest): unknown[] {
+    const input: unknown[] = [];
+    for (const msg of request.messages) {
+      if (msg.role === 'system') continue;
+      if (msg.role === 'user') {
+        input.push({ role: 'user', content: msg.content });
+      } else if (msg.role === 'assistant') {
+        if (msg.content) {
+          input.push({ role: 'assistant', content: msg.content });
         }
+        if (msg.toolCalls && msg.toolCalls.length > 0) {
+          for (const tc of msg.toolCalls) {
+            input.push({
+              type: 'function_call',
+              call_id: tc.id,
+              name: tc.name,
+              arguments: tc.arguments || '{}',
+            });
+          }
+        }
+      } else if (msg.role === 'tool') {
+        input.push({
+          type: 'function_call_output',
+          call_id: msg.toolCallId ?? 'tool_call',
+          output: msg.content,
+        });
       }
-      if (request.maxTokens !== undefined) {
-        payload.max_completion_tokens = request.maxTokens;
-      }
-      if (request.temperature !== undefined) {
-        payload.temperature = request.temperature;
-      }
-      if (request.responseFormat?.type === 'json') {
-        payload.response_format = { type: 'json_object' };
-      }
+    }
+    return input;
+  }
 
-      let stream;
-      try {
-        stream = await this.client.chat.completions.create(
-          payload as unknown as ChatCompletionCreateParamsStreaming,
-          { signal: request.signal },
-        );
-      } catch (firstErr) {
-        const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
-        if (
-          msg.includes('reasoning_effort') ||
-          msg.includes('max_completion_tokens') ||
-          msg.includes('temperature') ||
-          msg.includes('response_format')
-        ) {
-          const fallback: OpenAIStreamPayload = {
-            model: request.model,
-            messages,
-            stream: true,
-          };
-          if (tools) {
-            fallback.tools = tools;
-            if (msg.includes('reasoning_effort')) {
-              fallback.reasoning_effort = 'none';
+  /**
+   * Native OpenAI /v1/responses streaming adapter (required by GPT-6+ with function tools).
+   */
+  private async *streamResponsesApi(request: UnifiedChatRequest): AsyncIterable<UnifiedStreamEvent> {
+    const extraSystems = request.messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content);
+    const instructions = [request.systemPrompt, ...extraSystems].filter(Boolean).join('\n\n');
+
+    const body: Record<string, unknown> = {
+      model: request.model,
+      input: this.mapResponsesInput(request),
+      stream: true,
+    };
+    if (instructions) {
+      body.instructions = instructions;
+    }
+    if (request.tools && request.tools.length > 0) {
+      body.tools = request.tools.map((t) => ({
+        type: 'function',
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      }));
+    }
+    if (request.maxTokens !== undefined) {
+      body.max_output_tokens = request.maxTokens;
+    }
+    if (request.temperature !== undefined) {
+      body.temperature = request.temperature;
+    }
+    if (request.responseFormat?.type === 'json') {
+      body.text = { format: { type: 'json_object' } };
+    }
+
+    const res = await fetch(`${this.baseURL}/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: request.signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const errJson = (await res.json().catch(() => null)) as {
+        error?: { message?: string };
+        message?: string;
+      } | null;
+      const errMsg = errJson?.error?.message ?? errJson?.message ?? `OpenAI Responses API error (${res.status})`;
+      throw normalizeLLMError('openai', { status: res.status, message: errMsg });
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const emittedCallIds = new Set<string>();
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() ?? '';
+
+      for (const frame of frames) {
+        let eventName = '';
+        const dataLines: string[] = [];
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) continue;
+        const rawData = dataLines.join('\n');
+        if (rawData === '[DONE]') continue;
+
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+
+        const evType = (parsed.type as string | undefined) || eventName;
+
+        if (evType === 'response.output_text.delta') {
+          const delta = parsed.delta as string | undefined;
+          if (delta) {
+            yield { type: 'text_delta', text: delta };
+          }
+        } else if (evType === 'response.output_item.done') {
+          const item = parsed.item as
+            | { type?: string; call_id?: string; id?: string; name?: string; arguments?: string }
+            | undefined;
+          if (item?.type === 'function_call' && item.name) {
+            const callId = item.call_id || item.id || `call_${Date.now()}`;
+            if (!emittedCallIds.has(callId)) {
+              emittedCallIds.add(callId);
+              yield {
+                type: 'tool_call_done',
+                toolCall: {
+                  id: callId,
+                  name: item.name,
+                  arguments: item.arguments || '{}',
+                },
+              };
             }
           }
-          if (request.maxTokens !== undefined && msg.includes('max_completion_tokens')) {
-            fallback.max_tokens = request.maxTokens;
-          }
-          stream = await this.client.chat.completions.create(
-            fallback as unknown as ChatCompletionCreateParamsStreaming,
-            { signal: request.signal },
-          );
-        } else {
-          throw firstErr;
-        }
-      }
-
-      const pendingToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
-      let finishReason: string | undefined;
-
-      for await (const chunk of stream) {
-        const choice = chunk.choices?.[0];
-        if (!choice) continue;
-
-        if (choice.finish_reason) {
-          finishReason = choice.finish_reason;
-        }
-
-        const delta = choice.delta;
-        if (delta?.content) {
-          yield { type: 'text_delta', text: delta.content };
-        }
-
-        if (delta?.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            const existing = pendingToolCalls.get(idx) ?? {
-              id: tc.id ?? `call_${idx}_${Date.now()}`,
-              name: '',
-              arguments: '',
+        } else if (evType === 'response.completed' || evType === 'response.done') {
+          const resp = parsed.response as
+            | {
+                usage?: {
+                  input_tokens?: number;
+                  output_tokens?: number;
+                  input_tokens_details?: { cached_tokens?: number };
+                };
+              }
+            | undefined;
+          if (resp?.usage) {
+            yield {
+              type: 'usage',
+              usage: {
+                inputTokens: resp.usage.input_tokens,
+                outputTokens: resp.usage.output_tokens,
+                cachedInputTokens: resp.usage.input_tokens_details?.cached_tokens,
+              },
             };
-            if (tc.id) existing.id = tc.id;
-            if (tc.function?.name) existing.name += tc.function.name;
-            if (tc.function?.arguments) existing.arguments += tc.function.arguments;
-            pendingToolCalls.set(idx, existing);
           }
+        } else if (evType === 'error' || evType === 'response.failed') {
+          const errObj = (parsed.error ?? (parsed.response as { error?: unknown } | undefined)?.error) as
+            | { message?: string }
+            | undefined;
+          throw normalizeLLMError('openai', {
+            status: 400,
+            message: errObj?.message || 'OpenAI Responses stream failed',
+          });
         }
+      }
+    }
 
-        if (chunk.usage) {
-          yield {
-            type: 'usage',
-            usage: {
-              inputTokens: chunk.usage.prompt_tokens,
-              outputTokens: chunk.usage.completion_tokens,
-            },
+    yield { type: 'done' };
+  }
+
+  /**
+   * Standard /v1/chat/completions streaming adapter (for DeepSeek, OpenRouter, Ollama, and other compatible providers).
+   */
+  private async *streamChatCompletions(request: UnifiedChatRequest): AsyncIterable<UnifiedStreamEvent> {
+    const messages = this.mapChatMessages(request);
+    const tools = this.mapChatTools(request);
+
+    const payload: ChatCompletionCreateParamsStreaming = {
+      model: request.model,
+      messages,
+      stream: true,
+    };
+    if (tools) payload.tools = tools;
+    if (request.maxTokens !== undefined) {
+      payload.max_completion_tokens = request.maxTokens;
+    }
+    if (request.temperature !== undefined) {
+      payload.temperature = request.temperature;
+    }
+    if (request.responseFormat?.type === 'json') {
+      payload.response_format = { type: 'json_object' };
+    }
+
+    let stream;
+    try {
+      stream = await this.client.chat.completions.create(payload, { signal: request.signal });
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+      // If a proxy/model requires /v1/responses, switch seamlessly!
+      if (msg.includes('/v1/responses') || msg.includes('reasoning_effort')) {
+        yield* this.streamResponsesApi(request);
+        return;
+      }
+      if (
+        msg.includes('max_completion_tokens') ||
+        msg.includes('temperature') ||
+        msg.includes('response_format')
+      ) {
+        const fallback: ChatCompletionCreateParamsStreaming = {
+          model: request.model,
+          messages,
+          stream: true,
+        };
+        if (tools) fallback.tools = tools;
+        if (request.maxTokens !== undefined && msg.includes('max_completion_tokens')) {
+          fallback.max_tokens = request.maxTokens;
+        }
+        stream = await this.client.chat.completions.create(fallback, { signal: request.signal });
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const pendingToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+    let finishReason: string | undefined;
+
+    for await (const chunk of stream) {
+      const choice = chunk.choices?.[0];
+      if (!choice) continue;
+
+      if (choice.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
+
+      const delta = choice.delta;
+      if (delta?.content) {
+        yield { type: 'text_delta', text: delta.content };
+      }
+
+      if (delta?.tool_calls) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          const existing = pendingToolCalls.get(idx) ?? {
+            id: tc.id ?? `call_${idx}_${Date.now()}`,
+            name: '',
+            arguments: '',
           };
+          if (tc.id) existing.id = tc.id;
+          if (tc.function?.name) existing.name += tc.function.name;
+          if (tc.function?.arguments) existing.arguments += tc.function.arguments;
+          pendingToolCalls.set(idx, existing);
         }
       }
 
-      const sortedIndices = [...pendingToolCalls.keys()].sort((a, b) => a - b);
-      for (const idx of sortedIndices) {
-        const tc = pendingToolCalls.get(idx)!;
-        if (tc.name) {
-          yield { type: 'tool_call_done', toolCall: tc };
-        }
+      if (chunk.usage) {
+        yield {
+          type: 'usage',
+          usage: {
+            inputTokens: chunk.usage.prompt_tokens,
+            outputTokens: chunk.usage.completion_tokens,
+          },
+        };
       }
+    }
 
-      yield { type: 'done', finishReason };
+    const sortedIndices = [...pendingToolCalls.keys()].sort((a, b) => a - b);
+    for (const idx of sortedIndices) {
+      const tc = pendingToolCalls.get(idx)!;
+      if (tc.name) {
+        yield { type: 'tool_call_done', toolCall: tc };
+      }
+    }
+
+    yield { type: 'done', finishReason };
+  }
+
+  async *chatStream(request: UnifiedChatRequest): AsyncIterable<UnifiedStreamEvent> {
+    try {
+      // Official OpenAI API uses the modern /v1/responses API by default;
+      // OpenAI-compatible third-party endpoints (DeepSeek, OpenRouter, Ollama) use /v1/chat/completions.
+      if (this.isOfficialOpenAI) {
+        yield* this.streamResponsesApi(request);
+      } else {
+        yield* this.streamChatCompletions(request);
+      }
     } catch (err) {
       throw normalizeLLMError('openai', err);
     }
