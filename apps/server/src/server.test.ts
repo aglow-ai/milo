@@ -55,12 +55,26 @@ describe('@milo/server API integration', () => {
     const snoozed = (await snoozeRes.json()) as { trigger: { status: string } };
     expect(snoozed.trigger.status).toBe('snoozed');
 
-    // 4. Profile & Memory + Export Markdown
+    // 4. Custom Profile Sections (create, rename) & Memory + Export Markdown
     await ctx.app.request('/api/profile/preferences', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ entries: [{ key: '饮食', value: '控糖、不喝奶茶' }] }),
     });
+    const customSecRes = await ctx.app.request(`/api/profile/${encodeURIComponent('健康与运动')}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries: [{ key: '跑步', value: '每周三次 5km' }] }),
+    });
+    expect(customSecRes.status).toBe(200);
+    const renameSecRes = await ctx.app.request(`/api/profile/${encodeURIComponent('健康与运动')}/rename`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nextSection: '健康管理' }),
+    });
+    expect(renameSecRes.status).toBe(200);
+    const renamedSec = (await renameSecRes.json()) as { section: { section: string } };
+    expect(renamedSec.section.section).toBe('健康管理');
     await ctx.app.request('/api/memories', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

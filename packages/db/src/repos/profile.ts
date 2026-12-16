@@ -1,10 +1,11 @@
 import {
-  PROFILE_SECTION_LABELS,
   type ProfileEntry,
   type ProfileSectionKey,
   type ProfileTrustLevel,
   type UserProfileSection,
   estimateTokens,
+  getProfileSectionLabel,
+  normalizeProfileSectionName,
 } from '@milo/shared';
 import type { SqliteClient } from '../sqlite.js';
 
@@ -18,7 +19,7 @@ interface ProfileRow {
 
 function mapRow(row: ProfileRow): UserProfileSection {
   return {
-    section: row.section,
+    section: getProfileSectionLabel(row.section),
     entries: JSON.parse(row.content_json) as ProfileEntry[],
     trust_level: row.trust_level,
     version: row.version,
@@ -30,17 +31,24 @@ export class ProfileRepo {
   constructor(private readonly db: SqliteClient) {}
 
   getSection(section: ProfileSectionKey): UserProfileSection | null {
+    const normalized = normalizeProfileSectionName(section);
     const row = this.db
       .prepare('SELECT * FROM user_profile WHERE section = ?')
-      .get(section) as ProfileRow | undefined;
+      .get(normalized) as ProfileRow | undefined;
     return row ? mapRow(row) : null;
   }
 
   getAllSections(): UserProfileSection[] {
     const rows = this.db
-      .prepare('SELECT * FROM user_profile ORDER BY section ASC')
+      .prepare('SELECT * FROM user_profile ORDER BY updated_at DESC, section ASC')
       .all() as unknown as ProfileRow[];
-    return rows.map(mapRow);
+    const mapped = rows.map(mapRow);
+    // Keep '基本画像' first when present for natural reading order
+    return mapped.sort((a, b) => {
+      if (a.section === '基本画像') return -1;
+      if (b.section === '基本画像') return 1;
+      return b.updated_at - a.updated_at;
+    });
   }
 
   upsertSection(
@@ -48,8 +56,9 @@ export class ProfileRepo {
     entries: ProfileEntry[],
     trustLevel: ProfileTrustLevel = 'inferred',
   ): UserProfileSection {
+    const normalizedSection = normalizeProfileSectionName(section);
     const now = Date.now();
-    const existing = this.getSection(section);
+    const existing = this.getSection(normalizedSection);
 
     // Trust guardrail: inferred updates must not silently downgrade user_explicit trust
     const effectiveTrust: ProfileTrustLevel =
@@ -70,20 +79,49 @@ export class ProfileRepo {
            SET content_json = ?, trust_level = ?, version = version + 1, updated_at = ?
            WHERE section = ?`,
         )
-        .run(JSON.stringify(normalized), effectiveTrust, now, section);
+        .run(JSON.stringify(normalized), effectiveTrust, now, normalizedSection);
     } else {
       this.db
         .prepare(
           `INSERT INTO user_profile (section, content_json, trust_level, version, updated_at)
            VALUES (?, ?, ?, 1, ?)`,
         )
-        .run(section, JSON.stringify(normalized), effectiveTrust, now);
+        .run(normalizedSection, JSON.stringify(normalized), effectiveTrust, now);
     }
-    return this.getSection(section)!;
+    return this.getSection(normalizedSection)!;
+  }
+
+  renameSection(oldSection: ProfileSectionKey, newSection: ProfileSectionKey): UserProfileSection | null {
+    const from = normalizeProfileSectionName(oldSection);
+    const to = normalizeProfileSectionName(newSection);
+    const source = this.getSection(from);
+    if (!source) return null;
+    if (from === to) return source;
+
+    const target = this.getSection(to);
+    return this.db.transaction(() => {
+      if (target) {
+        const mergedMap = new Map<string, ProfileEntry>();
+        for (const e of target.entries) mergedMap.set(e.key.toLowerCase(), e);
+        for (const e of source.entries) mergedMap.set(e.key.toLowerCase(), e);
+        const trust: ProfileTrustLevel =
+          source.trust_level === 'user_explicit' || target.trust_level === 'user_explicit'
+            ? 'user_explicit'
+            : 'inferred';
+        this.upsertSection(to, [...mergedMap.values()], trust);
+        this.deleteSection(from);
+      } else {
+        this.db
+          .prepare('UPDATE user_profile SET section = ?, updated_at = ? WHERE section = ?')
+          .run(to, Date.now(), from);
+      }
+      return this.getSection(to)!;
+    });
   }
 
   deleteSection(section: ProfileSectionKey): boolean {
-    const res = this.db.prepare('DELETE FROM user_profile WHERE section = ?').run(section);
+    const normalized = normalizeProfileSectionName(section);
+    const res = this.db.prepare('DELETE FROM user_profile WHERE section = ?').run(normalized);
     return Number(res.changes) > 0;
   }
 
@@ -93,22 +131,12 @@ export class ProfileRepo {
       return { markdown: '（暂无核心画像，将随日常对话逐步了解用户）', tokenEstimate: 0 };
     }
 
-    const order: ProfileSectionKey[] = [
-      'identity',
-      'preferences',
-      'routines',
-      'relationships',
-      'goals',
-    ];
-    const byKey = new Map(sections.map((s) => [s.section, s]));
-
     const lines: string[] = [];
     let currentTokens = 0;
 
-    for (const key of order) {
-      const sec = byKey.get(key);
-      if (!sec || sec.entries.length === 0) continue;
-      const header = `### ${PROFILE_SECTION_LABELS[key]}`;
+    for (const sec of sections) {
+      if (sec.entries.length === 0) continue;
+      const header = `### ${getProfileSectionLabel(sec.section)}`;
       const headerTokens = estimateTokens(header);
       if (currentTokens + headerTokens > maxTokens) break;
 

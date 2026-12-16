@@ -2,8 +2,8 @@ import { z } from 'zod';
 import type { MiloDb } from '@milo/db';
 import { type ModelRouter, generateStructured } from '@milo/llm';
 import {
-  PROFILE_SECTION_LABELS,
   formatLocalDateTime,
+  getProfileSectionLabel,
 } from '@milo/shared';
 
 export interface RecallEvidence {
@@ -142,14 +142,12 @@ export class SagRecallEngine {
         if (results.length >= limit + 2) break;
         const keyLower = entry.key.toLowerCase();
         const valLower = entry.value.toLowerCase();
-        const isLocationEntry =
-          sec.section === 'identity' &&
-          /(居住|城市|所在地|位置|住址|地点)/.test(entry.key + entry.value);
-        const isCommunicationStyle =
-          sec.section === 'preferences' && /(沟通|风格|称呼|语言)/.test(entry.key);
+        const isLocationEntry = /(居住|城市|所在地|位置|住址|地点)/.test(entry.key + entry.value);
+        const isCommunicationStyle = /(沟通|风格|称呼|语言)/.test(entry.key);
 
         const matchedByText =
           lowerQuery.includes(keyLower) ||
+          lowerQuery.includes(sec.section.toLowerCase()) ||
           valLower
             .split(/[\s，。、；：]+/)
             .some((token) => token.length >= 2 && lowerQuery.includes(token));
@@ -160,7 +158,7 @@ export class SagRecallEngine {
               id: `profile:${sec.section}:${entry.key}`,
               source: 'profile',
               timestamp: entry.updated_at ?? sec.updated_at,
-              snippet: `[画像/${PROFILE_SECTION_LABELS[sec.section]}] ${entry.key}：${entry.value}`,
+              snippet: `[画像/${getProfileSectionLabel(sec.section)}] ${entry.key}：${entry.value}`,
             },
             entry.value,
           );
@@ -190,7 +188,7 @@ export class SagRecallEngine {
     for (const sec of sections) {
       const keys = sec.entries.map((e) => e.key).slice(0, 6);
       if (keys.length > 0) {
-        parts.push(`${PROFILE_SECTION_LABELS[sec.section]}(${keys.join('、')})`);
+        parts.push(`${getProfileSectionLabel(sec.section)}(${keys.join('、')})`);
       }
     }
 

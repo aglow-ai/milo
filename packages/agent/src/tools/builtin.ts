@@ -190,8 +190,7 @@ export const BUILTIN_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
         importance: { type: 'number', description: '重要度 0.1-1.0，默认 0.85' },
         profile_section: {
           type: 'string',
-          enum: ['identity', 'preferences', 'routines', 'relationships', 'goals'],
-          description: '若属于核心画像，同时写入核心画像分节',
+          description: '若属于核心画像，填写中文分类名（如“基本画像”“个人偏好”“健康与身体”“工作与项目”等）',
         },
         profile_key: { type: 'string', description: '画像条目键名（如“饮食偏好”）' },
       },
@@ -514,9 +513,7 @@ export async function executeBuiltinTool(
             keywords: z.array(z.string().min(1).max(32)).max(12).optional(),
             ttl_kind: MemoryTtlKindSchema.optional(),
             importance: z.number().min(0.1).max(1).optional(),
-            profile_section: z
-              .enum(['identity', 'preferences', 'routines', 'relationships', 'goals'])
-              .optional(),
+            profile_section: z.string().trim().min(1).max(40).optional(),
             profile_key: z.string().optional(),
           })
           .parse(args);

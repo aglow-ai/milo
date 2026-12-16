@@ -150,8 +150,8 @@ export class SleepConsolidator {
             '2. 每条事实必须简洁独立、带清晰主语（如"用户父母60多岁，带父母出游不适合泡温泉，偏好轻松休闲节奏"），附带 source_message_id。',
             '3. 为每条事实生成 3~6 个高召回「场景触发词」keywords（如 ["父母","老人","旅游","出游","温泉","轻松","行程"]），覆盖用户未来可能用到的口语同义词。',
             '4. 区分生命周期 ttl_kind：permanent（居住地、家人、饮食偏好、职业习惯等长期属性）vs episodic（某次节日计划、短期项目、临时安排等阶段性上下文）。',
-            '5. 仅当属于最核心的长期画像属性时，才填写 profile_update（identity/preferences/routines/relationships/goals）。profile_update.key 必须使用 2~6 字简洁中文短语（严禁英文下划线 key）；若已有同义键名必须完全复用原键名以覆盖更新。',
-            existingProfileKeys ? `当前已有画像键名：${existingProfileKeys}` : '',
+            '5. 仅当属于核心长期画像属性时，才填写 profile_update。section 和 key 均使用 2~6 字简洁中文短语（严禁英文下划线）：优先归入「当前已有画像分类」并复用同义键名；仅当出现独立的新生活维度（如「健康与身体」「工作与技术」「兴趣爱好」「投资理财」）时才创建新分类，避免为相似主题重复建类。',
+            existingProfileKeys ? `当前已有画像分类与键名：${existingProfileKeys}` : '参考常用分类：基本画像、个人偏好、作息与习惯、重要人物、工作与项目、健康与身体、当前目标',
             '6. 若无值得记忆的内容，返回 {"facts": []}。',
           ]
             .filter(Boolean)

@@ -261,9 +261,21 @@ export const api = {
       maxTokens: number;
     }>('/api/profile'),
   updateProfileSection: (section: ProfileSectionKey, entries: ProfileEntry[]) =>
-    requestJson<{ section: UserProfileSection }>(`/api/profile/${section}`, {
+    requestJson<{ section: UserProfileSection }>(`/api/profile/${encodeURIComponent(section)}`, {
       method: 'PATCH',
       body: JSON.stringify({ entries }),
+    }),
+  renameProfileSection: (section: ProfileSectionKey, nextSection: ProfileSectionKey) =>
+    requestJson<{ section: UserProfileSection }>(
+      `/api/profile/${encodeURIComponent(section)}/rename`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ nextSection }),
+      },
+    ),
+  deleteProfileSection: (section: ProfileSectionKey) =>
+    requestJson<{ ok: boolean }>(`/api/profile/${encodeURIComponent(section)}`, {
+      method: 'DELETE',
     }),
   listMemories: (params?: {
     status?: string;

@@ -1,7 +1,7 @@
 import type { MiloDb } from '@milo/db';
 import {
-  PROFILE_SECTION_LABELS,
   formatLocalDateTime,
+  getProfileSectionLabel,
 } from '@milo/shared';
 
 export function exportMemoryMarkdown(db: MiloDb, timezone = 'Asia/Shanghai'): string {
@@ -26,7 +26,7 @@ export function exportMemoryMarkdown(db: MiloDb, timezone = 'Asia/Shanghai'): st
     lines.push('（暂无核心画像条目）', '');
   } else {
     for (const sec of sections) {
-      lines.push(`### ${PROFILE_SECTION_LABELS[sec.section]} (v${sec.version})`);
+      lines.push(`### ${getProfileSectionLabel(sec.section)} (v${sec.version})`);
       for (const entry of sec.entries) {
         lines.push(`- **${entry.key}**：${entry.value}`);
       }

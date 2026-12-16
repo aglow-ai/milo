@@ -112,6 +112,18 @@ export function MemoryPage() {
     pushToast('已更新个人画像', 'success');
   }
 
+  async function handleRenameSection(section: ProfileSectionKey, nextSection: ProfileSectionKey) {
+    await api.renameProfileSection(section, nextSection);
+    void loadProfileAndCounts();
+    pushToast(`已将分类重命名为「${nextSection}」`, 'success');
+  }
+
+  async function handleDeleteSection(section: ProfileSectionKey) {
+    await api.deleteProfileSection(section);
+    void loadProfileAndCounts();
+    pushToast(`已删除分类「${section}」`, 'info');
+  }
+
   async function handleEditMemory(id: string, content: string) {
     const { memory } = await api.updateMemory(id, { content });
     setMemories((prev) => prev.map((m) => (m.id === id ? memory : m)));
@@ -256,7 +268,12 @@ export function MemoryPage() {
 
         {/* Active View */}
         {activeTab === 'profile' && (
-          <ProfilePanel sections={sections} onUpdateSection={handleUpdateSection} />
+          <ProfilePanel
+            sections={sections}
+            onUpdateSection={handleUpdateSection}
+            onRenameSection={handleRenameSection}
+            onDeleteSection={handleDeleteSection}
+          />
         )}
 
         {(activeTab === 'list' || activeTab === 'history') && (

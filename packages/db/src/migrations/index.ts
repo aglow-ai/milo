@@ -155,6 +155,17 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories(status, ttl_kind, importance DESC);
     `,
   },
+  {
+    version: 3,
+    name: 'v3_dynamic_profile_sections',
+    sql: `
+      UPDATE OR IGNORE user_profile SET section = '基本画像' WHERE section = 'identity';
+      UPDATE OR IGNORE user_profile SET section = '个人偏好' WHERE section = 'preferences';
+      UPDATE OR IGNORE user_profile SET section = '作息与习惯' WHERE section = 'routines';
+      UPDATE OR IGNORE user_profile SET section = '重要人物' WHERE section = 'relationships';
+      UPDATE OR IGNORE user_profile SET section = '当前目标' WHERE section = 'goals';
+    `,
+  },
 ];
 
 export function runMigrations(db: SqliteClient): void {

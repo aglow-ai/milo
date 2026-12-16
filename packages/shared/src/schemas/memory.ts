@@ -1,21 +1,36 @@
 import { z } from 'zod';
 
-export const ProfileSectionKeySchema = z.enum([
-  'identity',
-  'preferences',
-  'routines',
-  'relationships',
-  'goals',
-]);
+export const ProfileSectionKeySchema = z.string().trim().min(1).max(40);
 export type ProfileSectionKey = z.infer<typeof ProfileSectionKeySchema>;
 
-export const PROFILE_SECTION_LABELS: Record<ProfileSectionKey, string> = {
+export const PROFILE_SECTION_LABELS: Record<string, string> = {
   identity: '基本画像',
   preferences: '个人偏好',
   routines: '作息与习惯',
   relationships: '重要人物',
   goals: '当前目标',
 };
+
+export const SUGGESTED_PROFILE_SECTIONS = [
+  '基本画像',
+  '个人偏好',
+  '作息与习惯',
+  '重要人物',
+  '工作与项目',
+  '健康与身体',
+  '当前目标',
+  '兴趣爱好',
+] as const;
+
+export function normalizeProfileSectionName(raw: string): string {
+  const trimmed = raw.trim().slice(0, 40);
+  if (!trimmed) return '基本画像';
+  return PROFILE_SECTION_LABELS[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function getProfileSectionLabel(section: string): string {
+  return PROFILE_SECTION_LABELS[section.toLowerCase()] ?? section;
+}
 
 export const TrustLevelSchema = z.enum(['user_explicit', 'inferred', 'external']);
 export type TrustLevel = z.infer<typeof TrustLevelSchema>;

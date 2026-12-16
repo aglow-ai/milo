@@ -484,7 +484,7 @@ export function createMiloServer(options?: {
   });
 
   app.patch('/api/profile/:section', async (c) => {
-    const section = ProfileSectionKeySchema.parse(c.req.param('section'));
+    const section = ProfileSectionKeySchema.parse(decodeURIComponent(c.req.param('section')));
     const body = await c.req.json();
     const parsed = z.object({ entries: z.array(ProfileEntrySchema) }).parse(body);
     const updated = orchestrator.profileManager.replaceSection(section, parsed.entries, 'user_explicit');
@@ -492,8 +492,18 @@ export function createMiloServer(options?: {
     return c.json({ section: updated });
   });
 
+  app.post('/api/profile/:section/rename', async (c) => {
+    const section = ProfileSectionKeySchema.parse(decodeURIComponent(c.req.param('section')));
+    const body = await c.req.json();
+    const parsed = z.object({ nextSection: ProfileSectionKeySchema }).parse(body);
+    const updated = db.profile.renameSection(section, parsed.nextSection);
+    if (!updated) return c.json({ error: 'NOT_FOUND', message: '画像分类不存在' }, 404);
+    eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
+    return c.json({ section: updated });
+  });
+
   app.delete('/api/profile/:section', (c) => {
-    const section = ProfileSectionKeySchema.parse(c.req.param('section'));
+    const section = ProfileSectionKeySchema.parse(decodeURIComponent(c.req.param('section')));
     db.profile.deleteSection(section);
     eventHub.broadcast({ type: 'data_changed', scope: 'profile' });
     return c.json({ ok: true });
